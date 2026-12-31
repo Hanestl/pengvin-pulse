@@ -4,6 +4,12 @@
 
 Pulse starts with a measurement question: how closely does the host script tick follow the title frame rate? The top-right HUD reports **script callbacks, not display FPS**. Ctrl+F8 toggles the panel without resetting the sample window.
 
+## Install and update in PengVIn
+
+In **Mods → Sources**, add `https://github.com/Hanestl/pengvin-pulse` (the repository, not a tag). Refresh, install **PengVIn Pulse** via the prebuilt package, then enable it. Later, refresh this same source and choose **Update** with the game closed. No Rust toolchain is needed. Do not install a second manual copy.
+
+The catalog on `main` references a versioned Linux x86-64 GitHub Release with SHA-256 verification. This is third-party native code, not an official PengVIn release. Only install from a source you trust.
+
 ## Build offline
 
 Use Rust 1.98+ with Cargo and a local PengVIn source workspace containing `pengvin-mod` 0.3.3 (ABI 1.9). Tested build toolchain: Rust 1.100.1. On a standard install:
