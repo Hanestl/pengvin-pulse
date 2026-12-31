@@ -110,7 +110,14 @@ impl Area<'_> {
         );
     }
 }
-pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style) {
+pub fn draw(
+    s: &Overlay,
+    r: Reading,
+    shown: Option<u32>,
+    h: Hardware,
+    style: Style,
+    digits: Option<&mut crate::digits::Digits>,
+) {
     if s.width < 320. || s.height < 160. {
         return;
     }
@@ -131,7 +138,7 @@ pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style) {
         }
         pad = u * 0.85;
         step = (line * 1.18).ceil();
-        head = s.measure("1% Low", size * 0.86).0 + s.measure("~888.8", size).0 + u;
+        head = (u * 9.4).max(s.measure("1%", size * 0.86).0 + s.measure("888.8", size).0 + u);
         body = 0.;
         for (i, row) in rows.iter().enumerate() {
             totals[i] = 0.;
@@ -186,14 +193,34 @@ pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style) {
     };
     let left = x + pad;
     let (main, low) = numbers(r, std::time::Instant::now());
-    area(left, base, head, step * 2.).text(&main, size * 2.08, WHITE, 1);
-    let low_y = base + 2. * step;
-    let low_w = s.measure("1% Low", size * 0.86).0;
-    area(left, low_y, low_w, step).text("1% Low", size * 0.86, SOFT, 0);
+    let extra = shown.filter(|_| main != "—").map(|v| format!("({v})"));
+    let bar = step * 2.;
+    let extra_w = if extra.is_some() { head * 0.44 } else { 0. };
+    let main_w = head - extra_w;
+    let height = (bar * 0.67).min(main_w / (0.58 * main.len().max(1) as f32));
+    if !digits.is_some_and(|cache| {
+        cache.draw(
+            s,
+            &main,
+            [left + main_w * 0.5, base + bar * 0.48],
+            [main_w * 0.95, height],
+            WHITE,
+        )
+    }) {
+        area(left, base, main_w, bar).text(&main, size * 2.08, WHITE, 1);
+    }
+    if let Some(value) = extra {
+        area(left + main_w, base, extra_w, bar).text(&value, size, MINT, 1);
+    }
+    let low_y = base + bar;
+    let low_w = s.measure("1%", size * 0.86).0;
+    let label_x = left + pad * 0.24;
+    let gap = pad * 0.35;
+    area(label_x, low_y, low_w, step).text("1%", size * 0.86, SOFT, 0);
     area(
-        left + low_w + pad * 0.35,
+        label_x + low_w + gap,
         low_y,
-        head - low_w - pad * 0.35,
+        head - pad * 0.48 - low_w - gap,
         step,
     )
     .text(&low, size, GOLD, 2);

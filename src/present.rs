@@ -84,6 +84,7 @@ impl Feed {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Report {
     pub reading: Reading,
+    pub feedback: crate::feedback::Feedback,
     pub last: Option<Instant>,
     pub extent: (u32, u32),
     pub processed: u64,
@@ -94,6 +95,7 @@ pub struct Report {
 }
 #[derive(Default)]
 pub struct Clock {
+    pub feedback: Option<crate::feedback::Reader>,
     probe: Probe,
     prev: Option<Stamp>,
     pub report: Report,
@@ -196,6 +198,7 @@ pub struct Choice {
     pub source: &'static str,
     pub reason: &'static str,
     pub value: Reading,
+    pub shown: Option<u32>,
 }
 pub fn choose(now: Instant, script: Reading, report: Report, generation: u64) -> Choice {
     let fresh = |at: Option<Instant>| at.is_some_and(|t| now.saturating_duration_since(t) < STALE);
@@ -219,6 +222,7 @@ pub fn choose(now: Instant, script: Reading, report: Report, generation: u64) ->
             source: "present",
             reason: "active",
             value: r,
+            shown: report.feedback.fps(now),
         };
     };
     if !script.paused && fresh(script.rate_at) && script.rate > 0. {
@@ -226,12 +230,14 @@ pub fn choose(now: Instant, script: Reading, report: Report, generation: u64) ->
             source: "script",
             reason,
             value: script,
+            shown: None,
         }
     } else {
         Choice {
             source: "none",
             reason,
             value: Reading::default(),
+            shown: None,
         }
     }
 }

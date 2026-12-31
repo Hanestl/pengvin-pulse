@@ -49,6 +49,7 @@ pub struct Paint {
     at: Instant,
     source: &'static str,
     reading: Reading,
+    shown: Option<u32>,
 }
 impl Paint {
     pub fn from_choice(at: Instant, c: Choice) -> Self {
@@ -56,6 +57,7 @@ impl Paint {
             at,
             source: c.source,
             reading: c.value,
+            shown: c.shown,
         }
     }
 }
@@ -134,9 +136,11 @@ impl Session {
             if self.history.len() < 600 {
                 let _ = write!(
                     self.history,
-                    "{}:{}:{rate:.1}:{low},",
+                    "{}:{}:{rate:.1}:{low}:{},",
                     now.saturating_duration_since(self.start).as_millis(),
-                    c.source
+                    c.source,
+                    c.shown
+                        .map_or_else(|| "-".to_string(), |fps| fps.to_string())
                 );
             }
             self.last_point = Some(now);
@@ -240,7 +244,22 @@ impl Session {
             age(a.rate_at),
             age(a.low_at)
         );
+        let fb = p.feedback;
+        let _ = write!(
+            line,
+            " feedback={} flags={} fb_frames={} fb_generated={} fb_confirmed={} fb_ms={:.2} fb_age_ms={} fb_resets={} shown={}",
+            fb.status,
+            fb.flags,
+            fb.frames,
+            fb.generated,
+            fb.confirmed,
+            fb.span_ns as f64 / 1e6,
+            age(fb.at),
+            fb.resets,
+            value(c.shown.map(f64::from))
+        );
         if let Some(last) = self.paint {
+            let _ = write!(line, " draw_shown={}", value(last.shown.map(f64::from)));
             let (rate, low) = crate::hud::numbers(last.reading, last.at);
             let _ = write!(
                 line,
@@ -254,6 +273,7 @@ impl Session {
             line.push_str(" draw_source=none");
         }
         for (tag, x) in [
+            ("perf6", fb.timing),
             ("present6", r.six),
             ("six", a.six),
             ("host", a.host),

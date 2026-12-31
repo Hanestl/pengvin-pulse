@@ -150,6 +150,9 @@ impl Shared {
         };
         clock.align(generation, script);
         clock.drain(rx, now);
+        if let Some(reader) = &mut clock.feedback {
+            clock.report.feedback = reader.poll(now, generation);
+        }
         let (mut r, exit) = {
             let Ok(mut p) = self.reading.lock() else {
                 return;
@@ -178,6 +181,7 @@ impl Shared {
     }
     fn work(&self, dir: PathBuf, feed: Arc<Feed>, rx: Receiver<Stamp>) {
         let mut clock = Clock::default();
+        clock.feedback = Some(crate::feedback::Reader::open());
         let mut logger = logbook::Session::new(dir);
         let mut sensors = Sensors::discover();
         let mut last = None;
@@ -224,6 +228,7 @@ pub struct Pulse {
     dy: AtomicU32,
     probe: Mutex<Probe>,
     draw_clock: Mutex<DrawClock>,
+    digits: Mutex<crate::digits::Digits>,
     state: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
     feed: Arc<Feed>,
@@ -271,6 +276,7 @@ impl NativeMod for Pulse {
             dy: AtomicU32::new(0),
             probe: Mutex::default(),
             draw_clock: Mutex::default(),
+            digits: Mutex::default(),
             state: Arc::default(),
             worker: Mutex::default(),
             feed: Arc::new(feed),
@@ -345,14 +351,14 @@ impl NativeMod for Pulse {
         let mode = cfg
             .register_choice(
                 "low_method",
-                "1% Low 计算方式",
+                "1% 低帧计算方式",
                 "分位数取最慢 1% 的边界值；平均法取这部分间隔平均耗时的倒数。",
                 &["分位数", "最慢 1% 平均法"],
                 0,
                 Some(low_mode),
                 user,
             )
-            .ok_or("无法注册1% Low 计算方式")?;
+            .ok_or("无法注册1% 低帧计算方式")?;
         self.mean.store(cfg.get_choice(mode) == 1, Relaxed);
         let scale = cfg
             .register_int(
@@ -502,6 +508,7 @@ impl NativeMod for Pulse {
         hud::draw(
             s,
             display.value,
+            display.shown,
             h,
             hud::Style {
                 corner: self.corner.load(Relaxed),
@@ -511,6 +518,7 @@ impl NativeMod for Pulse {
                 opacity: self.opacity.load(Relaxed) as f32 / 100.,
                 memory_temp: self.memory_temp.load(Relaxed),
             },
+            self.digits.try_lock().ok().as_deref_mut(),
         );
         if let Ok(mut painted) = self.state.painted.try_lock() {
             *painted = Some(logbook::Paint::from_choice(now, display));

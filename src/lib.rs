@@ -1,3 +1,5 @@
+mod digits;
+mod feedback;
 mod hud;
 mod logbook;
 mod metrics;
