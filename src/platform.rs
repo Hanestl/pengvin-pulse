@@ -1,6 +1,6 @@
 use crate::{
     hud, logbook,
-    metrics::{Probe, Reading},
+    metrics::{Comparison, Probe, Reading, Recent},
     sensors::{Hardware, Sensors},
 };
 use pengvin_mod::{
@@ -20,9 +20,94 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Overlay calls run on a worker and may be coalesced. Never use them as presents.
+#[derive(Default)]
+struct DrawClock {
+    last: Option<Instant>,
+    epoch: u64,
+    recent: Recent,
+    scratch: Vec<Duration>,
+    snapshot: Comparison,
+    refreshed: Option<Instant>,
+}
+impl DrawClock {
+    fn observe(&mut self, now: Instant, epoch: u64) -> Option<Comparison> {
+        if epoch != self.epoch {
+            *self = Self {
+                epoch,
+                ..Self::default()
+            };
+        }
+        let then = self.last.replace(now)?;
+        let dt = now.saturating_duration_since(then);
+        if dt >= Duration::from_millis(1500) {
+            self.recent = Recent::default();
+            self.refreshed = None;
+            self.snapshot = Comparison::default();
+            return Some(self.snapshot);
+        }
+        if !dt.is_zero() {
+            self.recent.add(now, dt);
+        }
+        if self
+            .refreshed
+            .is_some_and(|v| now.saturating_duration_since(v) < Duration::from_millis(500))
+        {
+            return None;
+        }
+        self.snapshot = self.recent.snapshot(now, &mut self.scratch);
+        self.refreshed = Some(now);
+        Some(self.snapshot)
+    }
+}
+#[derive(Default)]
+struct Published {
+    live: Reading,
+    draw_at: Option<Instant>,
+    exit: Option<(Instant, Reading)>,
+}
+impl Published {
+    fn publish(&mut self, mut next: Reading, now: Instant) {
+        if next.background
+            && !self.live.background
+            && !self.live.paused
+            && self.live.rate_at.is_some()
+        {
+            self.exit = Some((now, self.for_log(now)));
+        }
+        if self.live.epoch == next.epoch {
+            next.draw = self.live.draw;
+        } else {
+            self.draw_at = None;
+        }
+        self.live = next;
+    }
+    fn for_log(&self, now: Instant) -> Reading {
+        let mut r = self.live;
+        let expired = |t: Option<Instant>| {
+            t.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500))
+        };
+        if r.paused || expired(r.rate_at) {
+            r.rate = 0.;
+            r.id_rate = 0.;
+            r.six = Comparison::default();
+            r.host = Comparison::default();
+            r.low = None;
+            r.draw = Comparison::default();
+            r.coverage = None;
+        }
+        if expired(r.low_at) {
+            r.low = None;
+        }
+        if expired(self.draw_at) {
+            r.draw = Comparison::default();
+        }
+        r
+    }
+}
 #[derive(Default)]
 struct Shared {
-    reading: Mutex<Reading>,
+    reading: Mutex<Published>,
     passes: AtomicU32,
     pre_tenths: AtomicU32,
     hardware: Mutex<Hardware>,
@@ -54,11 +139,24 @@ impl Shared {
             }
             if last.elapsed() >= Duration::from_secs(5) {
                 last = Instant::now();
-                let mut r = self.reading.lock().map(|v| *v).unwrap_or_default();
-                r.pre_rate = self.pre_rate();
-                if let Ok(on) = self.logging.lock() {
-                    self.log_failed
-                        .store(logbook::append(&dir, r, *on).is_err(), Relaxed);
+                let Ok(on) = self.logging.lock() else { break };
+                if *on {
+                    let now = Instant::now();
+                    let (mut r, exit) = {
+                        let Ok(mut p) = self.reading.lock() else {
+                            break;
+                        };
+                        (p.for_log(now), p.exit.take())
+                    };
+                    if !r.paused && r.rate > 0. {
+                        r.pre_rate = self.pre_rate();
+                    }
+                    let result = exit
+                        .map_or(Ok(()), |(at, reading)| {
+                            logbook::write_sample(&dir, reading, at, true)
+                        })
+                        .and_then(|_| logbook::write_sample(&dir, r, now, false));
+                    self.log_failed.store(result.is_err(), Relaxed);
                 }
             }
             thread::park_timeout(Duration::from_millis(500));
@@ -70,6 +168,7 @@ pub struct Pulse {
     dx: AtomicU32,
     dy: AtomicU32,
     probe: Mutex<Probe>,
+    draw_clock: Mutex<DrawClock>,
     state: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
     visible: AtomicBool,
@@ -83,6 +182,11 @@ pub struct Pulse {
 impl Pulse {
     fn set_logging(&self, value: bool) {
         if let Ok(mut on) = self.state.logging.lock() {
+            if value != *on
+                && let Ok(mut p) = self.state.reading.lock()
+            {
+                p.exit = None;
+            }
             *on = value;
             self.state.log_failed.store(false, Relaxed);
         }
@@ -110,6 +214,7 @@ impl NativeMod for Pulse {
             dx: AtomicU32::new(0),
             dy: AtomicU32::new(0),
             probe: Mutex::default(),
+            draw_clock: Mutex::default(),
             state: Arc::default(),
             worker: Mutex::default(),
             visible: AtomicBool::new(true),
@@ -281,28 +386,40 @@ impl NativeMod for Pulse {
         );
         Ok(())
     }
-    fn tick(&self, frame: u32, _dt: f64, ready: bool) {
+    fn tick(&self, frame: u32, dt: f64, ready: bool) {
         let now = Instant::now();
         let Ok(mut p) = self.probe.lock() else { return };
         p.configure(self.window.load(Relaxed) as usize, self.mean.load(Relaxed));
         let update = if self.host.input().window_focused() {
-            p.record(frame, now, ready)
+            p.record_host(frame, now, ready, dt)
         } else {
             p.background()
         };
         if let Some(r) = update
             && let Ok(mut last) = self.state.reading.lock()
         {
-            *last = r;
+            last.publish(r, now);
         }
     }
     fn overlay(&self, s: &Overlay) {
+        let now = Instant::now();
+        let Ok(r) = self.state.reading.try_lock().map(|v| v.live) else {
+            return;
+        };
+        if !r.paused
+            && r.rate_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1500))
+            && let Ok(mut draw) = self.draw_clock.try_lock()
+            && let Some(snapshot) = draw.observe(now, r.epoch)
+            && let Ok(mut last) = self.state.reading.try_lock()
+            && r.epoch == last.live.epoch
+        {
+            last.live.draw = snapshot;
+            last.draw_at = Some(now);
+        }
         if !self.visible.load(Relaxed) {
             return;
         }
-        let Ok(r) = self.state.reading.try_lock().map(|v| *v) else {
-            return;
-        };
         let Ok(h) = self.state.hardware.try_lock().map(|v| *v) else {
             return;
         };
@@ -335,7 +452,8 @@ unsafe extern "C" fn reset(user: usize, _: ActionId) {
     if let Ok(mut probe) = p.probe.lock()
         && let Ok(mut r) = p.state.reading.lock()
     {
-        *r = probe.manual();
+        r.exit = None;
+        r.publish(probe.manual(), Instant::now());
     }
 }
 unsafe extern "C" fn position(user: usize, _: ConfigId, v: u32) {
@@ -388,4 +506,47 @@ unsafe extern "C" fn set_mem(user: usize, _: ConfigId, v: bool) {
     unsafe { &*(user as *const Pulse) }
         .memory_temp
         .store(v, Relaxed);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transition_keeps_one_foreground_snapshot() {
+        let t = Instant::now();
+        let mut s = Published::default();
+        let r = Reading {
+            rate: 50.,
+            rate_at: Some(t),
+            low: Some(29.7),
+            low_at: Some(t),
+            ..Reading::default()
+        };
+        s.publish(r, t);
+        s.publish(
+            Reading {
+                paused: true,
+                background: true,
+                epoch: 1,
+                ..r
+            },
+            t,
+        );
+        assert_eq!(s.exit.take().unwrap().1.low, Some(29.7));
+        assert_eq!(s.for_log(t).low, None);
+        assert_eq!(s.for_log(t).rate, 0.);
+        assert_eq!(s.live.low, Some(29.7));
+        s.publish(r, t);
+        assert_eq!(s.for_log(t + Duration::from_secs(2)).low, None);
+    }
+    #[test]
+    fn draw_epoch_breaks_baseline() {
+        let t = Instant::now();
+        let mut d = DrawClock::default();
+        for i in 0..=125 {
+            d.observe(t + Duration::from_millis(i * 20), 1);
+        }
+        assert_eq!(d.snapshot.mean, Some(50.));
+        assert!(d.observe(t + Duration::from_secs(4), 2).is_none());
+        assert_eq!(d.snapshot.n, 0);
+    }
 }

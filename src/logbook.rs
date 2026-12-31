@@ -8,21 +8,23 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 const LIMIT: u64 = 512 * 1024;
-pub fn append(dir: &Path, reading: Reading, enabled: bool) -> io::Result<()> {
-    if !enabled {
-        return Ok(());
-    }
+pub fn write_sample(
+    dir: &Path,
+    reading: Reading,
+    now: std::time::Instant,
+    exit: bool,
+) -> io::Result<()> {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let stats = reading.stats;
-    let now = std::time::Instant::now();
+    let delay_ms = now.elapsed().as_millis();
     let age =
         |v: Option<std::time::Instant>| v.map(|t| now.saturating_duration_since(t).as_millis());
     let rounded = |v: Option<f64>| v.map(|x| (x * 10.).round() / 10.);
     let line = format!(
-        "{time} v={} ring={} tick={:.1} window={} coverage={:?} id_rate={:.1} pre={:?} mean={} paused={} background={} accepted={} gaps={} missed={} duplicate={} backwards={} invalid={} unready={} resets={} last={} ring_low={:?} six_n={} six_mean={:?} six_p99={:?} six_max_ms={:.2} rate_age_ms={:?} low_age_ms={:?}\n",
+        "{time} v={} ring={} tick={:.1} window={} coverage={:?} id_rate={:.1} pre={:?} mean={} paused={} background={} accepted={} gaps={} missed={} duplicate={} backwards={} invalid={} unready={} resets={} last={} ring_low={:?} six_n={} six_mean={:?} six_p99={:?} six_max_ms={:.2} rate_age_ms={:?} low_age_ms={:?} event={} delay_ms={} script_rate={:?} host_n={} host_rate={:?} host_mean={:?} host_p99={:?} draw_n={} draw_rate={:?} draw_mean={:?} draw_p99={:?}\n",
         env!("CARGO_PKG_VERSION"),
         reading.count,
         reading.rate,
@@ -48,7 +50,18 @@ pub fn append(dir: &Path, reading: Reading, enabled: bool) -> io::Result<()> {
         rounded(reading.six.boundary),
         reading.six.max_ms,
         age(reading.rate_at),
-        age(reading.low_at)
+        age(reading.low_at),
+        if exit { "focus_out" } else { "sample" },
+        delay_ms,
+        rounded(reading.six.rate),
+        reading.host.n,
+        rounded(reading.host.rate),
+        rounded(reading.host.mean),
+        rounded(reading.host.boundary),
+        reading.draw.n,
+        rounded(reading.draw.rate),
+        rounded(reading.draw.mean),
+        rounded(reading.draw.boundary)
     );
     rotate(dir, line.as_bytes(), LIMIT)
 }
@@ -78,7 +91,7 @@ fn rotate(dir: &Path, line: &[u8], cap: u64) -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn rotation_and_disable() {
+    fn rotation_and_summary() {
         let dir = std::env::temp_dir().join(format!(
             "pulse-test-{}-{}",
             std::process::id(),
@@ -87,7 +100,6 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        append(&dir, Reading::default(), false).unwrap();
         assert!(!dir.exists());
         for i in 0..10 {
             rotate(&dir, &[i; 4], 8).unwrap();
@@ -98,12 +110,13 @@ mod tests {
         assert_eq!(fs::read(&b).unwrap(), [6, 6, 6, 6, 7, 7, 7, 7]);
         assert!(rotate(&dir, b"oversized", 8).is_err());
         fs::remove_file(&a).unwrap();
-        append(
+        write_sample(
             &dir,
             Reading {
                 low: Some(41.6),
                 ..Reading::default()
             },
+            std::time::Instant::now(),
             true,
         )
         .unwrap();
@@ -113,8 +126,7 @@ mod tests {
                 && line.contains("six_n=0")
                 && line.contains("six_mean=None")
         );
-        append(&dir, Reading::default(), false).unwrap();
-        assert_eq!(fs::read_to_string(&a).unwrap(), line);
+        assert!(line.contains("event=focus_out") && line.contains("draw_n=0"));
         fs::remove_file(a).unwrap();
         fs::remove_file(b).unwrap();
         fs::remove_dir(dir).unwrap();

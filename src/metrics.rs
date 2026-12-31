@@ -27,6 +27,9 @@ pub struct Reading {
     pub rate_at: Option<Instant>,
     pub low_at: Option<Instant>,
     pub six: Comparison,
+    pub host: Comparison,
+    pub draw: Comparison,
+    pub epoch: u64,
     pub id_rate: f64,
     pub pre_rate: Option<f64>,
     pub coverage: Option<f64>,
@@ -45,6 +48,9 @@ impl Default for Reading {
             rate_at: None,
             low_at: None,
             six: Comparison::default(),
+            host: Comparison::default(),
+            draw: Comparison::default(),
+            epoch: 0,
             id_rate: 0.,
             pre_rate: None,
             coverage: None,
@@ -79,20 +85,21 @@ impl Coverage {
     }
 }
 
-fn one_percent_low(sorted: &[Duration], mean: bool) -> Option<f64> {
-    const DIVISOR: usize = 100;
-    let n = sorted.len();
-    if n < DIVISOR {
+// Only partition the slow tail; neither calculation needs a full sort.
+fn one_percent_low(values: &mut [Duration], mean: bool) -> Option<f64> {
+    let n = values.len();
+    if n < 100 {
         return None;
     }
-    if mean {
-        let tail = &sorted[n - n.div_ceil(DIVISOR)..];
-        Some(tail.len() as f64 / tail.iter().copied().sum::<Duration>().as_secs_f64())
+    let count = if mean { n.div_ceil(100) } else { n / 100 };
+    let (_, boundary, slower) = values.select_nth_unstable(n - count);
+    let seconds = if mean {
+        (*boundary + slower.iter().copied().sum::<Duration>()).as_secs_f64() / count as f64
     } else {
-        Some(1. / sorted[n - n / DIVISOR].as_secs_f64())
-    }
+        boundary.as_secs_f64()
+    };
+    Some(1. / seconds)
 }
-
 // Diagnostic only. Keep the six-second clock separate from the user ring.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Comparison {
@@ -100,19 +107,20 @@ pub struct Comparison {
     pub mean: Option<f64>,
     pub boundary: Option<f64>,
     pub max_ms: f64,
+    pub rate: Option<f64>,
 }
 #[derive(Default)]
-struct Recent {
+pub(crate) struct Recent {
     queue: VecDeque<(Instant, Duration)>,
 }
 impl Recent {
-    fn add(&mut self, now: Instant, dt: Duration) {
+    pub fn add(&mut self, now: Instant, dt: Duration) {
         if self.queue.len() == MAX_WINDOW {
             self.queue.pop_front();
         }
         self.queue.push_back((now, dt));
     }
-    fn snapshot(&mut self, now: Instant, scratch: &mut Vec<Duration>) -> Comparison {
+    pub fn snapshot(&mut self, now: Instant, scratch: &mut Vec<Duration>) -> Comparison {
         while self
             .queue
             .front()
@@ -122,17 +130,19 @@ impl Recent {
         }
         scratch.clear();
         scratch.extend(self.queue.iter().map(|p| p.1));
-        scratch.sort_unstable();
+        let total = scratch.iter().copied().sum::<Duration>().as_secs_f64();
         Comparison {
             n: scratch.len(),
+            rate: (total > 0.).then(|| scratch.len() as f64 / total),
             mean: one_percent_low(scratch, true),
             boundary: one_percent_low(scratch, false),
-            max_ms: scratch.last().map_or(0., |d| d.as_secs_f64() * 1000.),
+            max_ms: scratch.iter().max().map_or(0., |d| d.as_secs_f64() * 1000.),
         }
     }
 }
 pub struct Probe {
     recent: Recent,
+    host_recent: Recent,
     last_valid: Option<Instant>,
     last: Option<(u32, Instant)>,
     last_ready: Option<Instant>,
@@ -148,6 +158,7 @@ impl Default for Probe {
     fn default() -> Self {
         Self {
             recent: Recent::default(),
+            host_recent: Recent::default(),
             last_valid: None,
             last: None,
             last_ready: None,
@@ -173,6 +184,7 @@ impl Probe {
         self.reset_block();
         self.reading = Reading {
             window: previous.window,
+            epoch: self.reading.epoch,
             mean: previous.mean,
             stats: Stats {
                 resets: previous.stats.resets + 1,
@@ -188,6 +200,9 @@ impl Probe {
         self.advances = 0;
         // The HUD expires the previous reading independently of new callbacks.
         self.recent.queue.clear();
+        self.reading.epoch = self.reading.epoch.wrapping_add(1);
+        self.host_recent.queue.clear();
+        self.reading.host = Comparison::default();
         self.reading.six = Comparison::default();
         self.reading.id_rate = 0.;
     }
@@ -211,9 +226,8 @@ impl Probe {
     fn refresh_lows(&mut self) {
         self.scratch.clear();
         self.scratch.extend(self.samples.iter().copied());
-        self.scratch.sort_unstable();
         self.reading.low_at = self.last_valid;
-        self.reading.low = one_percent_low(&self.scratch, self.reading.mean);
+        self.reading.low = one_percent_low(&mut self.scratch, self.reading.mean);
     }
     pub fn background(&mut self) -> Option<Reading> {
         if self.reading.background {
@@ -225,7 +239,17 @@ impl Probe {
         self.reset_block();
         Some(self.reading)
     }
-    pub fn record(&mut self, id: u32, now: Instant, ready: bool) -> Option<Reading> {
+    #[cfg(test)]
+    fn record(&mut self, id: u32, now: Instant, ready: bool) -> Option<Reading> {
+        self.record_host(id, now, ready, 0.)
+    }
+    pub fn record_host(
+        &mut self,
+        id: u32,
+        now: Instant,
+        ready: bool,
+        host_dt: f64,
+    ) -> Option<Reading> {
         if self.reading.background {
             // A focus change is not a game stall. Resume with a fresh baseline,
             // even after a long absence, preserving the last foreground ring.
@@ -280,6 +304,12 @@ impl Probe {
         if valid {
             self.last_valid = Some(now);
             self.recent.add(now, dt);
+            if let Ok(delta) = Duration::try_from_secs_f64(host_dt)
+                && !delta.is_zero()
+                && delta < BREAK
+            {
+                self.host_recent.add(now, delta);
+            }
             self.reading.stats.accepted += 1;
             if self.samples.len() == self.reading.window {
                 self.samples.pop_front();
@@ -297,6 +327,7 @@ impl Probe {
         }
         self.reading.rate_at = Some(now);
         self.reading.six = self.recent.snapshot(now, &mut self.scratch);
+        self.reading.host = self.host_recent.snapshot(now, &mut self.scratch);
         self.reading.rate = self.ticks as f64 / self.elapsed.as_secs_f64();
         self.reading.id_rate = self.advances as f64 / self.elapsed.as_secs_f64();
         self.elapsed = Duration::ZERO;
@@ -450,12 +481,62 @@ mod tests {
         assert_eq!(c.push(2, false, 4), 50.);
     }
     #[test]
+    fn selection_matches_sorted_reference() {
+        for size in [99usize, 100, 101, 512, 1024, 9999, 10000] {
+            let data: Vec<_> = (0..size)
+                .map(|i| Duration::from_micros((1 + (i * 137) % 617) as u64))
+                .collect();
+            let mut sorted = data.clone();
+            sorted.sort_unstable();
+            for mean in [true, false] {
+                let expected = if size < 100 {
+                    None
+                } else if mean {
+                    let k = size.div_ceil(100);
+                    Some(
+                        k as f64
+                            / sorted[size - k..]
+                                .iter()
+                                .copied()
+                                .sum::<Duration>()
+                                .as_secs_f64(),
+                    )
+                } else {
+                    Some(1. / sorted[size - size / 100].as_secs_f64())
+                };
+                let got = one_percent_low(&mut data.clone(), mean);
+                assert_eq!(
+                    got.map(|x| (x * 10.).round()),
+                    expected.map(|x| (x * 10.).round())
+                );
+            }
+        }
+    }
+    #[test]
+    fn host_deltas_use_only_paired_intervals() {
+        let mut p = Probe::default();
+        let t = Instant::now();
+        for i in 0..=150 {
+            p.record_host(i, t + Duration::from_millis(i as u64 * 20), true, 0.016);
+        }
+        assert_eq!(p.reading.host.rate, Some(62.5));
+        assert_eq!(p.reading.six.rate, Some(50.));
+        let r = p
+            .record_host(155, t + Duration::from_millis(3500), true, 0.5)
+            .unwrap();
+        assert_eq!(r.host.n, 150);
+        assert_eq!(r.host.mean, Some(62.5));
+        let old = r.epoch;
+        assert_ne!(p.background().unwrap().epoch, old);
+        assert_eq!(p.reading.host.n, 0);
+    }
+    #[test]
     fn algorithms_and_thresholds() {
         let mut v = vec![Duration::from_millis(10); 101];
         v[100] = Duration::from_millis(30);
-        assert_eq!(one_percent_low(&v[..99], true), None);
-        assert_eq!(one_percent_low(&v, true), Some(50.));
-        assert!((one_percent_low(&v, false).unwrap() - 100. / 3.).abs() < 1e-8);
+        assert_eq!(one_percent_low(&mut v[..99], true), None);
+        assert_eq!(one_percent_low(&mut v, true), Some(50.));
+        assert!((one_percent_low(&mut v, false).unwrap() - 100. / 3.).abs() < 1e-8);
     }
     #[test]
     fn setting_changes() {
