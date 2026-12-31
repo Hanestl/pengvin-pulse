@@ -66,6 +66,9 @@ impl Shared {
     }
 }
 pub struct Pulse {
+    host: Host,
+    dx: AtomicU32,
+    dy: AtomicU32,
     probe: Mutex<Probe>,
     state: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -104,8 +107,11 @@ impl Drop for Pulse {
 }
 impl NativeMod for Pulse {
     const HAS_OVERLAY: bool = true;
-    fn init(_: Host) -> Result<Self, String> {
+    fn init(host: Host) -> Result<Self, String> {
         Ok(Self {
+            host,
+            dx: AtomicU32::new(0),
+            dy: AtomicU32::new(0),
             probe: Mutex::default(),
             state: Arc::default(),
             worker: Mutex::default(),
@@ -115,7 +121,7 @@ impl NativeMod for Pulse {
             window: AtomicU32::new(1024),
             mean: AtomicBool::new(false),
             scale: AtomicU32::new(100),
-            opacity: AtomicU32::new(84),
+            opacity: AtomicU32::new(74),
             memory_temp: AtomicBool::new(false),
             logging: AtomicBool::new(false),
         })
@@ -135,6 +141,36 @@ impl NativeMod for Pulse {
             )
             .ok_or("无法注册面板位置")?;
         self.corner.store(cfg.get_choice(c), Relaxed);
+        let dx = cfg
+            .register_int(
+                "offset_x",
+                "水平偏移（像素）",
+                "从所选角落向屏幕内侧移动。",
+                0,
+                0,
+                3840,
+                1,
+                Some(offset_x),
+                user,
+            )
+            .ok_or("无法注册水平偏移")?;
+        let dy = cfg
+            .register_int(
+                "offset_y",
+                "垂直偏移（像素）",
+                "从所选角落向内移动。挡住顶部菜单时可增加这个值。",
+                0,
+                0,
+                2160,
+                1,
+                Some(offset_y),
+                user,
+            )
+            .ok_or("无法注册垂直偏移")?;
+        self.dx
+            .store(cfg.get_int(dx).clamp(0, 3840) as u32, Relaxed);
+        self.dy
+            .store(cfg.get_int(dy).clamp(0, 2160) as u32, Relaxed);
         let n = cfg
             .register_int(
                 "ring_length",
@@ -181,7 +217,7 @@ impl NativeMod for Pulse {
                 "opacity",
                 "背景不透明度（%）",
                 "0% 为完全透明，100% 为完全不透明。",
-                84,
+                74,
                 0,
                 100,
                 1,
@@ -220,7 +256,7 @@ impl NativeMod for Pulse {
             .register_bool(
                 "diagnostics",
                 "显示采样诊断",
-                "在第四行查看样本数、覆盖率、跳号和重置原因。覆盖率低于 90% 时不显示 1% Low。",
+                "查看样本、覆盖率、跳号和重置原因。1% Low 前的 ~ 表示采样不完整。",
                 false,
                 Some(diagnostics),
                 user,
@@ -240,7 +276,7 @@ impl NativeMod for Pulse {
         self.set_logging(cfg.get_bool(l));
         host.actions()
             .action("toggle_pulse", "显示或隐藏监控面板")
-            .description("切换面板显示，不影响后台采样和日志。")
+            .description("显示或隐藏面板，不影响前台采样。切出游戏会自动暂停计时。")
             .default_key(KeyChord::new(VK_F8, MOD_CTRL))
             .on_trigger(toggle, user)
             .ok_or("无法注册面板快捷键")?;
@@ -265,7 +301,12 @@ impl NativeMod for Pulse {
         let now = Instant::now();
         let Ok(mut p) = self.probe.lock() else { return };
         p.configure(self.window.load(Relaxed) as usize, self.mean.load(Relaxed));
-        if let Some(r) = p.record(frame, now, ready)
+        let update = if self.host.input().window_focused() {
+            p.record(frame, now, ready)
+        } else {
+            p.background()
+        };
+        if let Some(r) = update
             && let Ok(mut last) = self.state.reading.lock()
         {
             *last = r;
@@ -295,6 +336,8 @@ impl NativeMod for Pulse {
             h,
             hud::Style {
                 corner: self.corner.load(Relaxed),
+                dx: self.dx.load(Relaxed) as f32,
+                dy: self.dy.load(Relaxed) as f32,
                 scale: self.scale.load(Relaxed) as f32 / 100.,
                 opacity: self.opacity.load(Relaxed) as f32 / 100.,
                 memory_temp: self.memory_temp.load(Relaxed),
@@ -358,6 +401,16 @@ unsafe extern "C" fn set_alpha(user: usize, _: ConfigId, v: i64) {
     unsafe { &*(user as *const Pulse) }
         .opacity
         .store(v.clamp(0, 100) as u32, Relaxed);
+}
+unsafe extern "C" fn offset_x(user: usize, _: ConfigId, v: i64) {
+    unsafe { &*(user as *const Pulse) }
+        .dx
+        .store(v.clamp(0, 3840) as u32, Relaxed);
+}
+unsafe extern "C" fn offset_y(user: usize, _: ConfigId, v: i64) {
+    unsafe { &*(user as *const Pulse) }
+        .dy
+        .store(v.clamp(0, 2160) as u32, Relaxed);
 }
 unsafe extern "C" fn set_mem(user: usize, _: ConfigId, v: bool) {
     unsafe { &*(user as *const Pulse) }

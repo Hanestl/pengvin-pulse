@@ -1,8 +1,8 @@
 use crate::{metrics::Reading, sensors::Hardware};
 use pengvin_mod::overlay::Overlay;
-const MINT: [f32; 4] = [0.42, 0.93, 0.84, 1.];
+const MINT: [f32; 4] = [0.40, 0.86, 0.78, 1.];
 const WHITE: [f32; 4] = [0.94, 0.97, 1., 1.];
-const SOFT: [f32; 4] = [0.70, 0.78, 0.89, 1.];
+const SOFT: [f32; 4] = [0.66, 0.72, 0.81, 1.];
 const GOLD: [f32; 4] = [1., 0.81, 0.5, 1.];
 fn int(n: Option<u64>, suffix: &str) -> String {
     n.map_or_else(|| "--".into(), |v| format!("{v}{suffix}"))
@@ -13,139 +13,210 @@ fn num(n: Option<f64>, suffix: &str) -> String {
 
 pub struct Style {
     pub corner: u32,
+    pub dx: f32,
+    pub dy: f32,
     pub scale: f32,
     pub opacity: f32,
     pub memory_temp: bool,
 }
 type Color = [f32; 4];
-struct Cell(&'static str, String, Color);
-fn cells(r: Reading, h: Hardware, memory_temp: bool) -> [Vec<Cell>; 3] {
-    let mut top = vec![
-        Cell("GPU", int(h.gpu, "%"), MINT),
-        Cell("", int(h.edge, "°C"), WHITE),
-        Cell("热点", int(h.hot, "°C"), SOFT),
+struct Cell(&'static str, String, &'static str, Color);
+fn fan(label: &'static str, rpm: Option<u64>) -> Cell {
+    Cell(label, int(rpm, ""), "8888", SOFT)
+}
+fn cells(h: Hardware, mem: bool) -> [Vec<Cell>; 3] {
+    let mut gpu = vec![
+        Cell("GPU", int(h.gpu, "%"), "100%", MINT),
+        Cell("热点", int(h.hot, "°C"), "888°C", SOFT),
     ];
-    if memory_temp {
-        top.push(Cell("显存温度", int(h.memory_temp, "°C"), SOFT));
+    if mem {
+        gpu.push(Cell("显存温度", int(h.memory_temp, "°C"), "888°C", SOFT));
     }
-    top.extend([
-        Cell("", int(h.clock, "MHz"), WHITE),
-        Cell("", int(h.watts, "W"), WHITE),
-        Cell("CPU", int(h.cpu, "%"), MINT),
-        Cell("", int(h.package, "°C"), WHITE),
+    gpu.extend([
+        Cell("", int(h.clock, "MHz"), "8888MHz", WHITE),
+        Cell("", int(h.watts, "W"), "888W", WHITE),
+        fan("RPM", h.rpm[0]),
     ]);
-    let fans = [
-        ("RPM  GPU", 0),
-        ("CPU", 1),
-        ("前部", 4),
-        ("底部", 3),
-        ("后顶", 2),
-    ]
-    .into_iter()
-    .map(|(label, i)| Cell(label, int(h.rpm[i], ""), SOFT))
-    .collect();
-    let quality = if r.reliable() { SOFT } else { GOLD };
-    let lower = vec![
-        Cell(
-            if r.paused { "暂停" } else { "回调/秒" },
-            num((r.rate > 0.).then_some(r.rate), ""),
-            GOLD,
-        ),
-        Cell("1% Low", num(r.low.filter(|_| r.reliable()), ""), quality),
-        Cell("显存", num(h.vram, "GiB"), MINT),
-        Cell("内存", num(h.ram, "GiB"), MINT),
+    let cpu = vec![
+        Cell("CPU", int(h.cpu, "%"), "100%", MINT),
+        Cell("", int(h.package, "°C"), "888°C", WHITE),
+        fan("RPM", h.rpm[1]),
+        Cell("显存", num(h.vram, "G"), "88.8G", MINT),
+        Cell("内存", num(h.ram, "G"), "88.8G", MINT),
     ];
-    [top, fans, lower]
+    let fans = vec![
+        fan("前部 RPM", h.rpm[4]),
+        fan("底部 RPM", h.rpm[3]),
+        fan("后顶 RPM", h.rpm[2]),
+    ];
+    [gpu, cpu, fans]
+}
+fn low_text(r: Reading) -> String {
+    if r.paused {
+        return "暂停".into();
+    }
+    if r.coverage == Some(0.) {
+        return "缺样".into();
+    }
+    match r.low {
+        None => "采样中".into(),
+        Some(v) if r.reliable() => format!("{v:.1}"),
+        Some(v) => format!("~{v:.1}"),
+    }
+}
+fn origin(screen: f32, extent: f32, pad: f32, offset: f32, far: bool) -> f32 {
+    let space = (screen - extent).max(0.);
+    let inset = pad.min(space / 2.);
+    let pos = (offset + inset).min(space - inset);
+    if far { space - pos } else { pos }
 }
 
-// Reserve widths using worst-case strings. Give all spare width to gaps,
-// never to the distance between a label and its value.
-fn templates(mem: bool) -> [Vec<&'static str>; 3] {
-    let mut top = vec!["100%", "888°C", "888°C"];
-    if mem {
-        top.push("888°C");
-    }
-    top.extend(["8888MHz", "888W", "100%", "888°C"]);
-    [
-        top,
-        vec!["8888"; 5],
-        vec!["888.8", "888.8", "88.8GiB", "88.8GiB"],
-    ]
+// Keep the number and its unit in separate font runs. Large numerals may
+// select the host display font, which has no Chinese glyphs.
+struct Area<'a> {
+    surface: &'a Overlay,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
 }
-pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&str>) {
-    if s.width < 120. || s.height < 80. {
-        return;
-    }
-    let rows = cells(r, h, style.memory_temp);
-    let examples = templates(style.memory_temp);
-    let mut size = (s.height / 1600.).clamp(0.52, 1.65) * style.scale;
-    let mut widths = [[0.0f32; 8]; 3];
-    let mut totals = [0.0f32; 3];
-    let mut content = 0.0f32;
-    for _ in 0..2 {
-        let unit = s.measure("0", size).0;
-        if unit <= 0. {
+impl Area<'_> {
+    fn text(&self, value: &str, scale: f32, color: Color, align: u8) {
+        if value.is_empty() || self.width <= 0. {
             return;
         }
-        content = 0.;
+        let s = self.surface;
+        let (w, h) = s.measure(value, scale);
+        let fit = scale
+            * (self.width / w.max(1.))
+                .min(self.height / h.max(1.))
+                .min(1.);
+        let (_, height) = s.measure(value, fit);
+        s.text(
+            self.x + self.width * f32::from(align) * 0.5,
+            self.y + (self.height - height) * 0.5,
+            value,
+            fit,
+            color,
+            i32::from(align),
+        );
+    }
+}
+pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&str>) {
+    if s.width < 320. || s.height < 160. {
+        return;
+    }
+    let rows = cells(h, style.memory_temp);
+    // At 2160p the old default was 1.35. Use actual line metrics to size the card.
+    let mut size = (s.height / 2160.).clamp(0.72, 1.1) * style.scale;
+    let mut widths = [[0.; 6]; 3];
+    let mut labels = [[0.; 6]; 3];
+    let mut totals = [0.; 3];
+    let mut body = 0.0f32;
+    let mut head = 0.;
+    let mut pad = 0.;
+    let mut step = 0.;
+    for _ in 0..4 {
+        let (u, line) = s.measure("0", size);
+        if u <= 0. || line <= 0. {
+            return;
+        }
+        pad = u * 0.85;
+        step = (line * 1.18).ceil();
+        head = s.measure("1% Low", size * 0.86).0 + s.measure("~888.8", size).0 + u;
+        body = 0.;
         for (i, row) in rows.iter().enumerate() {
             totals[i] = 0.;
             for (j, cell) in row.iter().enumerate() {
-                let label = if cell.0.is_empty() {
+                let lw = if cell.0.is_empty() {
                     0.
                 } else {
-                    s.measure(cell.0, size).0 + unit * 0.6
+                    s.measure(cell.0, size).0 + 0.55 * u
                 };
-                widths[i][j] = label + s.measure(examples[i][j], size).0;
+                labels[i][j] = lw;
+                widths[i][j] = lw + s.measure(cell.2, size).0;
                 totals[i] += widths[i][j];
             }
-            content = content.max(totals[i] + (row.len() - 1) as f32 * unit * 1.25);
+            body = body.max(totals[i] + (row.len() - 1) as f32 * u * 1.25);
         }
-        if content + unit * 2. <= s.width - 32. {
+        let ratio = (s.width - 24.) / (head + body + 4. * pad);
+        if ratio >= 1. {
             break;
         }
-        size *= (s.width - 36.) / (content + unit * 2.);
+        size *= ratio * 0.97;
     }
-    let (unit, line) = s.measure("0", size);
-    if unit <= 0. || line <= 0. {
-        return;
-    }
-    let step = line * 1.30;
-    let height = step * if debug.is_some() { 4.32 } else { 3.32 };
-    let width = content + 2. * unit;
-    let pad = (10. * size).min(15.);
-    let x = if style.corner % 2 == 1 {
-        s.width - pad - width
-    } else {
-        pad
-    };
-    let y = if style.corner >= 2 {
-        s.height - pad - height
-    } else {
-        pad
-    };
+    let width = head + body + 4. * pad;
+    let top = step * 0.18;
+    let height = top * 2. + step * if debug.is_some() { 4. } else { 3. };
+    let margin = (s.height / 180.).clamp(5., 16.);
+    let x = origin(s.width, width, margin, style.dx, style.corner % 2 == 1);
+    let y = origin(s.height, height, margin, style.dy, style.corner >= 2);
     s.rect(
         x,
         y,
         width,
         height,
-        [0.035, 0.064, 0.105, style.opacity],
-        7. * size,
+        [0.045, 0.071, 0.108, style.opacity],
+        pad * 0.6,
     );
+    let split = x + head + 2. * pad;
+    let base = y + top;
+    s.rect(
+        split,
+        base + step * 0.12,
+        (s.height / 1440.).max(1.),
+        step * 2.76,
+        [0.55, 0.68, 0.8, 0.32],
+        0.,
+    );
+    let area = |left, top, width, height| Area {
+        surface: s,
+        x: left,
+        y: top,
+        width,
+        height,
+    };
+    let left = x + pad;
+    let unit_w = head * 0.37;
+    let number_w = head - unit_w - pad * 0.35;
+    if r.paused || r.rate <= 0. {
+        let state = if r.background {
+            "后台暂停"
+        } else if r.paused {
+            "暂停"
+        } else {
+            "采样中"
+        };
+        area(left, base, head, 2. * step).text(state, size * 1.25, SOFT, 1);
+    } else {
+        area(left, base, number_w, step * 2.).text(
+            &format!("{:.0}", r.rate),
+            size * 2.08,
+            WHITE,
+            1,
+        );
+        area(left + head - unit_w, base, unit_w, step * 2.).text("回调/秒", size * 0.84, MINT, 1);
+    }
+    let low_y = base + 2. * step;
+    let low_w = s.measure("1% Low", size * 0.86).0;
+    area(left, low_y, low_w, step).text("1% Low", size * 0.86, SOFT, 0);
+    area(
+        left + low_w + pad * 0.35,
+        low_y,
+        head - low_w - pad * 0.35,
+        step,
+    )
+    .text(&low_text(r), size, GOLD, 2);
     for (i, row) in rows.iter().enumerate() {
-        let gap = (content - totals[i]) / (row.len() - 1) as f32;
-        let mut left = x + unit;
-        let baseline = y + line * 0.32 + step * i as f32;
-        for (j, Cell(label, value, color)) in row.iter().enumerate() {
-            let mut start = left;
-            let right = left + widths[i][j];
-            if !label.is_empty() {
-                s.text(left, baseline, label, size, *color, 0);
-                start += s.measure(label, size).0 + 0.6 * unit;
-            }
-            let fitted = size * ((right - start) / s.measure(value, size).0.max(1.)).min(1.);
-            s.text(right, baseline, value, fitted, WHITE, 2);
-            left = right + gap;
+        let gap = (body - totals[i]) / (row.len() - 1) as f32;
+        let mut cursor = split + pad;
+        let top = base + step * i as f32;
+        for (j, Cell(label, value, _, color)) in row.iter().enumerate() {
+            let lw = labels[i][j];
+            let w = widths[i][j];
+            area(cursor, top, lw, step).text(label, size, *color, 0);
+            area(cursor + lw, top, w - lw, step).text(value, size, WHITE, 2);
+            cursor += w + gap;
         }
     }
     if let Some(log) = debug {
@@ -169,33 +240,48 @@ pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&s
             },
             log
         );
-        let scale = size.min(size * content / s.measure(&info, size).0.max(1.));
-        s.text(x + unit, y + line * 0.32 + step * 3., &info, scale, SOFT, 0);
+
+        area(left, base + step * 3., width - 2. * pad, step).text(&info, size * 0.88, SOFT, 0);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn missing_samples_and_layout() {
+    fn grouped_fans() {
+        let h = Hardware {
+            rpm: [Some(1), Some(2), Some(3), Some(4), Some(5)],
+            ..Hardware::default()
+        };
         for mem in [true, false] {
-            let r = Reading {
-                low: Some(43.),
-                coverage: Some(0.),
-                ..Reading::default()
-            };
-            let rows = cells(r, Hardware::default(), mem);
-            for (row, widths) in rows.iter().zip(templates(mem)) {
-                assert_eq!(row.len(), widths.len());
-                assert!(row.len() <= 8);
-            }
-            assert_eq!(rows[2][1].1, "--");
-            assert_eq!(rows[1].len(), 5);
+            let rows = cells(h, mem);
+            assert_eq!(rows[0].len(), 5 + usize::from(mem));
+            assert_eq!(rows[0].last().unwrap().1, "1");
+            assert_eq!(rows[1][2].1, "2");
             assert_eq!(
-                rows[2].iter().map(|c| c.0).collect::<Vec<_>>(),
-                ["回调/秒", "1% Low", "显存", "内存"]
+                rows[2].iter().map(|c| c.1.as_str()).collect::<Vec<_>>(),
+                ["5", "4", "3"]
             );
         }
+    }
+    #[test]
+    fn quality_states() {
+        let mut r = Reading::default();
+        assert_eq!(low_text(r), "采样中");
+        r.low = Some(41.2);
+        r.coverage = Some(89.);
+        assert_eq!(low_text(r), "~41.2");
+        r.coverage = Some(90.);
+        assert_eq!(low_text(r), "41.2");
+        r.coverage = Some(0.);
+        assert_eq!(low_text(r), "缺样");
+        r.paused = true;
+        assert_eq!(low_text(r), "暂停");
+    }
+    #[test]
+    fn inset_is_bounded() {
+        assert_eq!(origin(1920., 700., 12., 90., true), 1118.);
+        assert_eq!(origin(1080., 100., 12., 2160., false), 968.);
+        assert_eq!(origin(1080., 100., 12., 2160., true), 12.);
     }
 }

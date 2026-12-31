@@ -7,7 +7,6 @@ use std::{
 pub struct Hardware {
     pub gpu: Option<u64>,
     pub cpu: Option<u64>,
-    pub edge: Option<u64>,
     pub hot: Option<u64>,
     pub memory_temp: Option<u64>,
     pub package: Option<u64>,
@@ -87,7 +86,6 @@ impl Sensors {
         let mut h = Hardware::default();
         if let Some(p) = &self.gpu {
             h.gpu = number(p, "device/gpu_busy_percent");
-            h.edge = number(p, "temp1_input").map(|v| v / 1000);
             h.hot = number(p, "temp2_input").map(|v| v / 1000);
             if fs::read_to_string(p.join("temp3_label"))
                 .is_ok_and(|v| v.trim().eq_ignore_ascii_case("mem"))

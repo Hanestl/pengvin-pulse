@@ -1,6 +1,6 @@
 name = "PengVIn Pulse"
-version = "0.3.1"
+version = "0.4.0"
 author = "Hanestl"
-description = "PengVIn 三行性能监控面板，显示 GPU、CPU、五组风扇转速、脚本回调率、1% Low、显存和内存占用。"
+description = "紧凑三行监控：脚本回调率、1% Low、GPU 热点、CPU 温度、五路风扇和内存。可调位置与缩放，切出时暂停计时。"
 library = "libpengvin_pulse.so"
 enabled = false

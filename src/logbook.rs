@@ -18,7 +18,7 @@ pub fn append(dir: &Path, reading: Reading, enabled: bool) -> io::Result<()> {
         .as_secs();
     let stats = reading.stats;
     let line = format!(
-        "{time} v={} ring={} tick={:.1} window={} coverage={:?} id_rate={:.1} pre={:?} mean={} paused={} accepted={} gaps={} missed={} duplicate={} backwards={} invalid={} unready={} resets={} last={}\n",
+        "{time} v={} ring={} tick={:.1} window={} coverage={:?} id_rate={:.1} pre={:?} mean={} paused={} background={} accepted={} gaps={} missed={} duplicate={} backwards={} invalid={} unready={} resets={} last={}\n",
         env!("CARGO_PKG_VERSION"),
         reading.count,
         reading.rate,
@@ -28,6 +28,7 @@ pub fn append(dir: &Path, reading: Reading, enabled: bool) -> io::Result<()> {
         reading.pre_rate,
         reading.mean,
         reading.paused,
+        reading.background,
         stats.accepted,
         stats.gaps,
         stats.missed,

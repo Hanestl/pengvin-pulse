@@ -33,6 +33,7 @@ pub struct Reading {
     pub mean: bool,
     pub stats: Stats,
     pub paused: bool,
+    pub background: bool,
 }
 impl Default for Reading {
     fn default() -> Self {
@@ -47,6 +48,7 @@ impl Default for Reading {
             mean: false,
             stats: Stats::default(),
             paused: false,
+            background: false,
         }
     }
 }
@@ -166,7 +168,24 @@ impl Probe {
         self.scratch.sort_unstable();
         self.reading.low = one_percent_low(&self.scratch, self.reading.mean);
     }
+    pub fn background(&mut self) -> Option<Reading> {
+        if self.reading.background {
+            return None;
+        }
+        self.reading.background = true;
+        self.reading.paused = true;
+        self.last = None;
+        self.reset_block();
+        Some(self.reading)
+    }
     pub fn record(&mut self, id: u32, now: Instant, ready: bool) -> Option<Reading> {
+        if self.reading.background {
+            // A focus change is not a game stall. Resume with a fresh baseline,
+            // even after a long absence, preserving the last foreground ring.
+            self.reading.background = false;
+            self.reading.paused = false;
+            self.last_ready = Some(now);
+        }
         if !ready {
             if self.reading.paused {
                 return None;
@@ -240,6 +259,23 @@ impl Probe {
 mod tests {
     use super::*;
 
+    #[test]
+    fn background_is_not_a_stall() {
+        let mut p = Probe::default();
+        let t = Instant::now();
+        p.record(1, t, true);
+        p.record(2, t + PERIOD, true);
+        assert!(p.background().unwrap().paused);
+        assert!(p.background().is_none());
+        let resumed = p.record(5000, t + BREAK * 4, true).unwrap();
+        assert!(!resumed.paused && !resumed.background);
+        assert_eq!(resumed.count, 1);
+        let r = p.record(5001, t + BREAK * 4 + PERIOD, true).unwrap();
+        assert_eq!(
+            (r.count, r.stats.gaps, r.stats.resets, r.rate),
+            (2, 0, 0, 2.)
+        );
+    }
     #[test]
     fn warmup_and_time_weighted_rate() {
         let mut p = Probe::default();
