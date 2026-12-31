@@ -23,10 +23,10 @@ fn cells(r: Reading, h: Hardware, memory_temp: bool) -> [Vec<Cell>; 3] {
     let mut top = vec![
         Cell("GPU", int(h.gpu, "%"), MINT),
         Cell("", int(h.edge, "°C"), WHITE),
-        Cell("HOT", int(h.hot, "°C"), SOFT),
+        Cell("热点", int(h.hot, "°C"), SOFT),
     ];
     if memory_temp {
-        top.push(Cell("MEM", int(h.memory_temp, "°C"), SOFT));
+        top.push(Cell("显存温度", int(h.memory_temp, "°C"), SOFT));
     }
     top.extend([
         Cell("", int(h.clock, "MHz"), WHITE),
@@ -37,9 +37,9 @@ fn cells(r: Reading, h: Hardware, memory_temp: bool) -> [Vec<Cell>; 3] {
     let fans = [
         ("RPM  GPU", 0),
         ("CPU", 1),
-        ("FRONT", 4),
-        ("BASE", 3),
-        ("OUT", 2),
+        ("前部", 4),
+        ("底部", 3),
+        ("后顶", 2),
     ]
     .into_iter()
     .map(|(label, i)| Cell(label, int(h.rpm[i], ""), SOFT))
@@ -47,14 +47,13 @@ fn cells(r: Reading, h: Hardware, memory_temp: bool) -> [Vec<Cell>; 3] {
     let quality = if r.reliable() { SOFT } else { GOLD };
     let lower = vec![
         Cell(
-            if r.paused { "WAIT" } else { "TICK/s" },
+            if r.paused { "暂停" } else { "回调/秒" },
             num((r.rate > 0.).then_some(r.rate), ""),
             GOLD,
         ),
-        Cell("1%", num(r.low.filter(|_| r.reliable()), ""), quality),
-        Cell("0.1%", num(r.tail.filter(|_| r.reliable()), ""), quality),
-        Cell("VRAM", num(h.vram, "GiB"), MINT),
-        Cell("RAM", num(h.ram, "GiB"), MINT),
+        Cell("1% Low", num(r.low.filter(|_| r.reliable()), ""), quality),
+        Cell("显存", num(h.vram, "GiB"), MINT),
+        Cell("内存", num(h.ram, "GiB"), MINT),
     ];
     [top, fans, lower]
 }
@@ -70,7 +69,7 @@ fn templates(mem: bool) -> [Vec<&'static str>; 3] {
     [
         top,
         vec!["8888"; 5],
-        vec!["888.8", "888.8", "888.8", "88.8GiB", "88.8GiB"],
+        vec!["888.8", "888.8", "88.8GiB", "88.8GiB"],
     ]
 }
 pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&str>) {
@@ -152,17 +151,22 @@ pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&s
     if let Some(log) = debug {
         let st = r.stats;
         let info = format!(
-            "{}/{}  {}  COV {}  ID {:.1}  PRE {}  GAP {}  NR {}  R {}:{}  LOG {}",
+            "{}/{}  {}  覆盖 {}  编号/秒 {:.1}  超分前 {}  跳号 {}  未就绪 {}  重置 {}·{}  日志{}",
             r.count,
             r.window,
-            if r.mean { "AVG" } else { "PCT" },
+            if r.mean { "平均" } else { "分位" },
             num(r.coverage, "%"),
             r.id_rate,
             num(r.pre_rate, ""),
             st.gaps,
             st.unready,
             st.resets,
-            st.reason.unwrap_or("-"),
+            match st.reason {
+                Some("manual") => "手动",
+                Some("idle10s") => "中断",
+                Some("window") => "改窗口",
+                _ => "无",
+            },
             log
         );
         let scale = size.min(size * content / s.measure(&info, size).0.max(1.));
@@ -188,6 +192,10 @@ mod tests {
             }
             assert_eq!(rows[2][1].1, "--");
             assert_eq!(rows[1].len(), 5);
+            assert_eq!(
+                rows[2].iter().map(|c| c.0).collect::<Vec<_>>(),
+                ["回调/秒", "1% Low", "显存", "内存"]
+            );
         }
     }
 }

@@ -1,41 +1,39 @@
 # PengVIn Pulse
 
-[简体中文](README.zh-CN.md) · Linux · v0.3.0 · Native mod
+适用于 Linux 的 PengVIn 原生性能监控模组 · v0.3.1
 
-Three compact rows: AMD GPU and Intel CPU, fan RPM, then script timing and memory. The CPU reading is package temperature and total utilization, not watts. Missing data shows `--`. Ctrl+F8 toggles visibility; Ctrl+F9 resets the interval history.
+## 安装与更新
 
-**TICK/s measures unique forward script callbacks per second, not display FPS.** Wall time across skipped IDs now counts. A gap still contributes no fabricated frame times. When rolling coverage falls below 90%, lows are withheld (`--`). At least 100 / 1,000 valid intervals are required. A 10 s break without a ready callback clears the history on resume. [Measurement notes](docs/validation.md).
+在 PengVIn 中打开「模组 → 源」，添加 `https://github.com/Hanestl/pengvin-pulse`，刷新后安装并启用预编译版。已安装的用户只需关闭游戏，刷新原来的源，点击「更新」。无需手动替换文件。
 
-## Settings
+**Ctrl + F8** 显示或隐藏面板，**Ctrl + F9** 清空窗口并重新采样。隐藏面板不会停止采样或关闭日志。
 
-- Ring length: 512–10,000 (default 1,024); resizing clears the window. Below 1,000, the 0.1% field stays unavailable.
-- Low calculation: Percentile (default) or Slowest mean (inverse mean interval).
-- Panel scale: 60–150%; Background opacity: 0–100%. Optional MEM is AMD VRAM temperature, not the hotspot.
-- Experimental PRE/s: **off by default**, restart required. Counts pre-upscaler callbacks only. May change FSR 4 processing; not generated or displayed frames. Leave off during normal play.
-- Diagnostics: COV is recent ID coverage; ID is ID advances per second; PRE is unavailable if the optional probe receives no events. R records the last reset.
-- Panel position: top left by default. Move to another corner if F3 overlaps.
-- Local diagnostic log: enabled by default. Every five seconds a background worker writes only timing counters and a timestamp in the host mod data directory. `pulse.log` and `pulse.log.1` are capped at 512 KiB each. Turning this off stops new writes, without deleting previous summaries. Nothing is uploaded.
-- Fan mapping for IT8689 boards: CPU 1, OUT 2, BASE 3, FRONT 4. Check your wiring. With multiple AMD GPUs, the largest VRAM device is preferred.
+## 三行面板怎么看
 
-## Install and update in PengVIn
+1. GPU 占用、核心温度、热点温度、频率、功耗，以及 CPU 总占用和封装温度。可选显示显存温度。
+2. 五组风扇转速（RPM）：显卡、CPU、前部、底部、后顶。IT8689 主板的 CPU、前部、底部、后顶依次对应 1、4、3、2 号接口，实际位置取决于接线。
+3. 回调/秒、1% Low、显存和系统内存占用。没有可用数据时显示 `--`。
 
+**回调/秒不是显示帧率。** 1% Low 统计脚本回调间隔，并不包含 XeFG 生成的显示帧。查看显示帧率请用 PengVIn 的 F3 面板。
 
-In **Mods → Sources**, add `https://github.com/Hanestl/pengvin-pulse` (the repository, not a tag). Refresh, install **PengVIn Pulse** via the prebuilt package, then enable it. Later, refresh this same source and choose **Update** with the game closed. No Rust toolchain is needed. Do not install a second manual copy.
+## 模组设置
 
-The catalog on `main` references a versioned Linux x86-64 GitHub Release with SHA-256 verification. This is third-party native code, not an official PengVIn release. Only install from a source you trust.
+| 设置 | 默认值 | 说明 |
+| --- | --- | --- |
+| 面板位置 | 左上角 | 可在四角之间切换，避免与 F3 重叠。 |
+| 滚动窗口长度 | 1024 | 保留最近 512～10000 个有效间隔。更改后重新采样。 |
+| 1% Low 计算方式 | 分位数 | 可选分位数或最慢 1% 平均法，切换不清空样本。 |
+| 面板缩放 | 100% | 文字和背景可一起缩放至 60%～150%。 |
+| 背景不透明度 | 84% | 0% 完全透明，100% 完全不透明。 |
+| 显示显存温度 | 关闭 | 需要显卡提供相应的温度传感器。 |
+| 超分前计数 | 关闭 | 实验性功能，修改后需重启游戏。可能影响 FSR 4 处理路径，建议保持关闭。 |
+| 显示采样诊断 | 关闭 | 额外显示一行采样信息。 |
+| 本地诊断日志 | 开启 | 每 5 秒写入一次本机采样摘要，不上传。 |
 
-## Build offline
+## 常见问题
 
-Use Rust 1.98+ with Cargo and a local PengVIn source workspace containing `pengvin-mod` 0.3.3 (ABI 1.9). Tested build toolchain: Rust 1.100.1. On a standard install:
+**为什么 1% Low 显示为 `--`？** 有效样本不足 100 个、最近窗口覆盖率低于 90%，或者采样暂停时会暂时隐藏数值。跳号不会清空历史；连续 10 秒没有就绪回调，恢复后重新统计。
 
-```sh
-./scripts/sdk.sh
-cargo test --locked --offline
-./scripts/package.sh
-```
+**诊断行里的数字是什么意思？** 覆盖表示最近一段编号中可用于统计的比例；编号/秒表示每秒推进的编号数；超分前表示超分处理前的调用次数，不是显示帧率。跳号、未就绪和重置记录相应事件的次数。
 
-For a separate checkout run `PENGVIN_SOURCE=/path/to/source ./scripts/sdk.sh`. The ignored `.sdk` symlink resolves to a specific local source directory. Check compatibility before relinking after an upgrade. Only use a trusted SDK. No game files or SDK sources are included here.
-
-## Try it
-
-With the game closed, copy the entire `dist/pengvin-pulse` folder into your existing PengVIn mods directory. Enable **PengVIn Pulse** in Mods before launching. To revert, disable it in Mods. The package is disabled by default; the build never installs it.
+**日志存在哪里？** 在 PengVIn 的模组数据目录下，`pulse.log` 与 `pulse.log.1` 各限 512 KiB，合计最多 1 MiB。关闭后停止写入，保留已有记录。

@@ -28,7 +28,6 @@ pub struct Reading {
     pub pre_rate: Option<f64>,
     pub coverage: Option<f64>,
     pub low: Option<f64>,
-    pub tail: Option<f64>,
     pub count: usize,
     pub window: usize,
     pub mean: bool,
@@ -43,7 +42,6 @@ impl Default for Reading {
             pre_rate: None,
             coverage: None,
             low: None,
-            tail: None,
             count: 0,
             window: WINDOW,
             mean: false,
@@ -79,16 +77,17 @@ impl Coverage {
     }
 }
 
-fn slow_rate(sorted: &[Duration], div: usize, mean: bool) -> Option<f64> {
+fn one_percent_low(sorted: &[Duration], mean: bool) -> Option<f64> {
+    const DIVISOR: usize = 100;
     let n = sorted.len();
-    if n < div {
+    if n < DIVISOR {
         return None;
     }
     if mean {
-        let tail = &sorted[n - n.div_ceil(div)..];
-        Some(tail.len() as f64 / tail.iter().map(Duration::as_secs_f64).sum::<f64>())
+        let tail = &sorted[n - n.div_ceil(DIVISOR)..];
+        Some(tail.len() as f64 / tail.iter().copied().sum::<Duration>().as_secs_f64())
     } else {
-        Some(1. / sorted[n - n / div].as_secs_f64())
+        Some(1. / sorted[n - n / DIVISOR].as_secs_f64())
     }
 }
 
@@ -165,8 +164,7 @@ impl Probe {
         self.scratch.clear();
         self.scratch.extend(self.samples.iter().copied());
         self.scratch.sort_unstable();
-        self.reading.low = slow_rate(&self.scratch, 100, self.reading.mean);
-        self.reading.tail = slow_rate(&self.scratch, 1000, self.reading.mean);
+        self.reading.low = one_percent_low(&self.scratch, self.reading.mean);
     }
     pub fn record(&mut self, id: u32, now: Instant, ready: bool) -> Option<Reading> {
         if !ready {
@@ -254,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn tail_and_eviction() {
+    fn one_percent_and_eviction() {
         let mut p = Probe::default();
         let mut t = Instant::now();
         let mut r = Reading::default();
@@ -295,7 +293,7 @@ mod tests {
         assert!(r.stats.unready > 0);
         assert!(r.stats.gaps > 0);
         assert!(r.coverage.unwrap() < 100.);
-        assert!((r.tail.unwrap() - 58.).abs() < 0.01);
+        assert!((r.low.unwrap() - 58.).abs() < 0.01);
     }
     #[test]
     fn discontinuities_keep_samples_and_report_reasons() {
@@ -349,9 +347,9 @@ mod tests {
     fn algorithms_and_thresholds() {
         let mut v = vec![Duration::from_millis(10); 101];
         v[100] = Duration::from_millis(30);
-        assert_eq!(slow_rate(&v, 1000, true), None);
-        assert_eq!(slow_rate(&v, 100, true), Some(50.));
-        assert!((slow_rate(&v, 100, false).unwrap() - 100. / 3.).abs() < 1e-8);
+        assert_eq!(one_percent_low(&v[..99], true), None);
+        assert_eq!(one_percent_low(&v, true), Some(50.));
+        assert!((one_percent_low(&v, false).unwrap() - 100. / 3.).abs() < 1e-8);
     }
     #[test]
     fn setting_changes() {
@@ -364,7 +362,7 @@ mod tests {
         p.configure(512, true);
         assert_eq!(p.reading.count, 512);
         assert!(p.reading.mean);
-        assert!(p.reading.tail.is_none());
+        assert_eq!(p.reading.low, Some(100.));
         p.configure(2048, true);
         assert_eq!(p.reading.count, 0);
         assert_eq!(p.reading.stats.reason, Some("window"));

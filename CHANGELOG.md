@@ -1,19 +1,19 @@
-# Changelog
+# 更新记录
 
-## 0.3.0 — sampling quality and adjustable HUD
+## 0.3.1 · 简体中文界面与精简统计
 
-- Count wall time through gaps, expose ID progression, and withhold lows below 90% recent coverage.
-- Configurable history and tail math; measured layout, scale, opacity and optional VRAM temperature.
-- Opt-in pre-upscale rate for diagnostics only; does not measure displayed frames.
+- 设置、选项、操作提示、面板、模组介绍和文档改用简体中文，保留原有配置键和选项顺序。
+- 删除 0.1% Low 的计算与显示，第三行只保留回调率、1% Low、显存和内存。
 
-## 0.2.0 — rolling history and hardware
+## 0.3.0 · 采样质量与面板设置
 
-- Preserve the ring across ID gaps and short readiness changes. Add diagnostics and Ctrl+F9.
-- Three rows, four corners, read-only AMD/Intel sensors and IT8689 fan channels.
-- Opt-out local timing summaries, bounded to two 512 KiB files.
+- 跳号时保留真实经过的时间，显示近期覆盖率。新增窗口长度、算法、缩放、不透明度和显存温度选项。
+- 增加默认关闭的超分前计数，用于诊断，不代表显示帧率。
 
-## 0.1.0 — initial probe
+## 0.2.0 · 硬件监控与滚动采样
 
-- Independent native mod, default off, Ctrl+F8 visibility toggle.
-- Script tick rate, 1,024-interval rolling tail and warm-up indicator.
-- Offline build, package and manual validation instructions.
+- 跳号或短暂未就绪时保留历史。增加手动重置、三行硬件面板、五路风扇转速和限量本地日志。
+
+## 0.1.0 · 初始测试版
+
+- 增加脚本回调计时、滚动统计与面板快捷键。

@@ -1,6 +1,6 @@
-# Publishing a PengVIn source update
+# 发布模组更新
 
-1. Bump `version` in both manifests, update the changelog and test the intended commit. Keep `pengvin-pulse` as the mod ID.
-2. Prepare the local SDK as in the README. Run `python3 scripts/release.py` (Python 3.11+). Check the catalog diff and the six files inside the archive. `path` is deliberately absent: launcher installs use the verified release, not the developer-only SDK symlink.
-3. Commit all intended changes, including `catalog.json`. Push a new `vX.Y.Z` tag for that commit and publish the two versioned artifacts from `dist` to that GitHub Release. Never replace an existing release archive.
-4. Check the anonymous release download and checksum before pushing `main`. Refresh the repository source in PengVIn. The launcher detects the changed version and checksum. A code push alone is not a release.
+1. 保留模组标识 `pengvin-pulse`，同步更新两个版本号、中文说明和更新记录。
+2. 准备本地 SDK，使用 Python 3.11 或更高版本执行 `python3 scripts/release.py`。检查清单差异和压缩包内的六个文件，不能包含宿主源码或本机路径。
+3. 将更新清单一起提交，推送新标签 `vX.Y.Z`，在 GitHub 预发布中上传压缩包及其校验文件，不覆盖旧版本。
+4. 匿名下载并核对校验值，确认一致后再推送 `main`。在启动器中刷新已有源并测试更新。

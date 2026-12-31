@@ -126,20 +126,20 @@ impl NativeMod for Pulse {
         let c = cfg
             .register_choice(
                 "corner",
-                "Panel position",
-                "Change corner to avoid overlap with F3.",
-                &["Top left", "Top right", "Bottom left", "Bottom right"],
+                "面板位置",
+                "选择面板所在的屏幕角落，避开 F3 性能面板。",
+                &["左上角", "右上角", "左下角", "右下角"],
                 0,
                 Some(position),
                 user,
             )
-            .ok_or("position")?;
+            .ok_or("无法注册面板位置")?;
         self.corner.store(cfg.get_choice(c), Relaxed);
         let n = cfg
             .register_int(
                 "ring_length",
-                "Ring length",
-                "Valid intervals, 512 to 10000. Changing this starts a new window.",
+                "滚动窗口长度",
+                "保留最近 512～10000 个有效间隔，默认 1024。修改后重新采样。",
                 1024,
                 512,
                 10000,
@@ -147,25 +147,25 @@ impl NativeMod for Pulse {
                 Some(window_size),
                 user,
             )
-            .ok_or("ring_length")?;
+            .ok_or("无法注册滚动窗口长度")?;
         window_value(self, cfg.get_int(n));
         let mode = cfg
             .register_choice(
                 "low_method",
-                "Low calculation",
-                "Boundary or inverse mean time of the slowest intervals.",
-                &["Percentile", "Slowest mean"],
+                "1% Low 计算方式",
+                "分位数取最慢 1% 的边界值；平均法取这部分间隔平均耗时的倒数。",
+                &["分位数", "最慢 1% 平均法"],
                 0,
                 Some(low_mode),
                 user,
             )
-            .ok_or("low_method")?;
+            .ok_or("无法注册1% Low 计算方式")?;
         self.mean.store(cfg.get_choice(mode) == 1, Relaxed);
         let scale = cfg
             .register_int(
                 "scale",
-                "Panel scale (%)",
-                "Fit text within the viewport.",
+                "面板缩放（%）",
+                "整体缩放文字和背景，范围为 60%～150%。",
                 100,
                 60,
                 150,
@@ -173,14 +173,14 @@ impl NativeMod for Pulse {
                 Some(set_scale),
                 user,
             )
-            .ok_or("scale")?;
+            .ok_or("无法注册面板缩放")?;
         self.scale
             .store(cfg.get_int(scale).clamp(60, 150) as u32, Relaxed);
         let alpha = cfg
             .register_int(
                 "opacity",
-                "Background opacity (%)",
-                "0 = transparent, 100 = opaque.",
+                "背景不透明度（%）",
+                "0% 为完全透明，100% 为完全不透明。",
                 84,
                 0,
                 100,
@@ -188,21 +188,30 @@ impl NativeMod for Pulse {
                 Some(set_alpha),
                 user,
             )
-            .ok_or("opacity")?;
+            .ok_or("无法注册背景不透明度")?;
         self.opacity
             .store(cfg.get_int(alpha).clamp(0, 100) as u32, Relaxed);
         let mem = cfg
             .register_bool(
                 "vram_temp",
-                "VRAM temperature",
-                "Show MEM when an AMD memory sensor is available.",
+                "显示显存温度",
+                "在第一行显示显存温度。没有可用传感器时显示 --。",
                 false,
                 Some(set_mem),
                 user,
             )
-            .ok_or("vram_temp")?;
+            .ok_or("无法注册显存温度")?;
         self.memory_temp.store(cfg.get_bool(mem), Relaxed);
-        let pre=cfg.register_bool("probe_upscale","Experimental PRE/s (restart)","Count upscaler passes, not displayed frames. Can change FSR4 processing. Restart game after changing.",false,None,user).ok_or("probe_upscale")?;
+        let pre = cfg
+            .register_bool(
+                "probe_upscale",
+                "超分前计数（实验性，需重启）",
+                "统计超分前的调用次数，不是显示帧率。可能影响 FSR 4，建议关闭。修改后需重启游戏。",
+                false,
+                None,
+                user,
+            )
+            .ok_or("无法注册超分前计数")?;
         if cfg.get_bool(pre) {
             // The host owns registration lifetime and removes callbacks on unload.
             let _ = host.world().register_pre_upscale(pre_pass, user);
@@ -210,45 +219,45 @@ impl NativeMod for Pulse {
         let d = cfg
             .register_bool(
                 "diagnostics",
-                "Diagnostics",
-                "Show sample counts, coverage, gaps and reset reason.",
+                "显示采样诊断",
+                "在第四行查看样本数、覆盖率、跳号和重置原因。覆盖率低于 90% 时不显示 1% Low。",
                 false,
                 Some(diagnostics),
                 user,
             )
-            .ok_or("diagnostics")?;
+            .ok_or("无法注册采样诊断")?;
         self.debug.store(cfg.get_bool(d), Relaxed);
         let l = cfg
             .register_bool(
                 "logging",
-                "Local diagnostic log",
-                "Local timing summary every 5 s. Two 512 KiB files, no uploads.",
+                "本地诊断日志",
+                "每 5 秒记录一次采样摘要，仅保存在本机，合计不超过 1 MiB。关闭后保留已有记录。",
                 true,
                 Some(logging),
                 user,
             )
-            .ok_or("logging")?;
+            .ok_or("无法注册本地诊断日志")?;
         self.set_logging(cfg.get_bool(l));
         host.actions()
-            .action("toggle_pulse", "Toggle Pulse")
-            .description("Show or hide the HUD")
+            .action("toggle_pulse", "显示或隐藏监控面板")
+            .description("切换面板显示，不影响后台采样和日志。")
             .default_key(KeyChord::new(VK_F8, MOD_CTRL))
             .on_trigger(toggle, user)
-            .ok_or("toggle")?;
+            .ok_or("无法注册面板快捷键")?;
         host.actions()
-            .action("reset_stats", "Reset timing")
-            .description("Clear the tick history and diagnostics")
+            .action("reset_stats", "重置采样统计")
+            .description("清空滚动窗口和采样计数，重新开始统计。")
             .default_key(KeyChord::new(VK_F9, MOD_CTRL))
             .on_trigger(reset, user)
-            .ok_or("reset")?;
+            .ok_or("无法注册重置快捷键")?;
         let state = Arc::clone(&self.state);
         let dir = PathBuf::from(host.data_dir());
-        let mut slot = self.worker.lock().map_err(|_| "worker")?;
+        let mut slot = self.worker.lock().map_err(|_| "无法访问采样线程")?;
         *slot = Some(
             thread::Builder::new()
                 .name("pulse-sensors".into())
                 .spawn(move || state.work(dir))
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| format!("无法启动采样线程：{e}"))?,
         );
         Ok(())
     }
@@ -273,11 +282,11 @@ impl NativeMod for Pulse {
             return;
         };
         let status = if !self.logging.load(Relaxed) {
-            "OFF"
+            "关"
         } else if self.state.log_failed.load(Relaxed) {
-            "ERR"
+            "写入失败"
         } else {
-            "ON"
+            "开"
         };
         r.pre_rate = self.state.pre_rate();
         hud::draw(

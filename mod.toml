@@ -1,6 +1,6 @@
 name = "PengVIn Pulse"
-version = "0.3.0"
+version = "0.3.1"
 author = "Hanestl"
-description = "Compact hardware and fan HUD with adjustable script timing, rolling coverage and two low-rate methods."
+description = "PengVIn 三行性能监控面板，显示 GPU、CPU、五组风扇转速、脚本回调率、1% Low、显存和内存占用。"
 library = "libpengvin_pulse.so"
 enabled = false
