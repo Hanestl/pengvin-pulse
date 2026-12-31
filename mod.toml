@@ -1,6 +1,6 @@
 name = "PengVIn Pulse"
-version = "0.7.1"
+version = "1.0.0"
 author = "Hanestl"
-description = "三行监控：基础帧率、帧生成后确认显示帧率、1% 低帧、温度、五路风扇及内存。切换窗口时按真实呈现继续统计。"
+description = "三行中文监控：基础帧率、帧生成后确认显示帧率、1% 低帧、温度、五路风扇及内存。内置面板中文标签，无需汉化启动器。"
 library = "libpengvin_pulse.so"
 enabled = false

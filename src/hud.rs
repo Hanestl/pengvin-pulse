@@ -1,4 +1,5 @@
 use crate::{
+    labels::{self, Label, Labels},
     metrics::{Reading, fresh},
     present::{self, Choice, Report},
     sensors::Hardware,
@@ -94,6 +95,20 @@ impl Area<'_> {
             return;
         }
         let s = self.surface;
+        if value == "—" {
+            let w = (self.height * 0.60).min(self.width).round().max(1.);
+            let thick = (self.height * 0.065).round().max(1.);
+            let x = self.x + (self.width - w) * f32::from(align) * 0.5;
+            s.rect(
+                x.round(),
+                (self.y + (self.height - thick) * 0.5).round(),
+                w,
+                thick,
+                color,
+                0.,
+            );
+            return;
+        }
         let (w, h) = s.measure(value, scale);
         let fit = scale
             * (self.width / w.max(1.))
@@ -166,7 +181,19 @@ impl Layout {
                     let lw = if cell.0.is_empty() {
                         0.
                     } else {
-                        measure(cell.0, size).0 + 0.55 * u
+                        let (prefix, name) = split_label(cell.0);
+                        let width = Label::find(name).map_or_else(
+                            || measure(cell.0, size).0,
+                            |label| {
+                                let prefix_w = if prefix.is_empty() {
+                                    0.
+                                } else {
+                                    measure(prefix, size).0
+                                };
+                                prefix_w + label.width(labels::height(line)) as f32
+                            },
+                        );
+                        width + 0.55 * u
                     };
                     labels[i][j] = lw;
                     widths[i][j] = lw + measure(cell.2, size).0;
@@ -204,8 +231,14 @@ impl Layout {
     }
 }
 
+fn split_label(text: &str) -> (&str, &str) {
+    text.strip_prefix("RPM  ")
+        .map_or(("", text), |s| ("RPM  ", s))
+}
+
 #[derive(Default)]
 pub struct Panel {
+    labels: Labels,
     pub hardware: Hardware,
     last: Option<(Hardware, bool)>,
     rows: [Vec<Cell>; 3],
@@ -332,7 +365,27 @@ impl Panel {
             for (j, Cell(label, value, _, color)) in row.iter().enumerate() {
                 let lw = labels[i][j];
                 let w = widths[i][j];
-                area(cursor, top, lw, step).text(label, size, *color, 0);
+                let (prefix, name) = split_label(label);
+                if let Some(run) = Label::find(name) {
+                    let prefix_w = if prefix.is_empty() {
+                        0.
+                    } else {
+                        s.measure(prefix, size).0
+                    };
+                    if !prefix.is_empty() {
+                        area(cursor, top, prefix_w, step).text(prefix, size, *color, 0);
+                    }
+                    let x = cursor + prefix_w;
+                    let h = labels::height(s.measure("0", size).1);
+                    if !self
+                        .labels
+                        .draw(s, run, [x, top + (step - h as f32) * 0.5], h, *color)
+                    {
+                        area(x, top, lw - prefix_w, step).text(run.fallback(), size, *color, 0);
+                    }
+                } else {
+                    area(cursor, top, lw, step).text(label, size, *color, 0);
+                }
                 area(cursor + lw, top, w - lw, step).text(value, size, WHITE, 2);
                 cursor += w + gap;
             }
@@ -385,6 +438,37 @@ mod tests {
         assert_eq!(origin(1920., 700., 12., 90., true), 1118.);
         assert_eq!(origin(1080., 100., 12., 2160., false), 968.);
         assert_eq!(origin(1080., 100., 12., 2160., true), 12.);
+    }
+    #[test]
+    fn stock_font_never_measures_han_labels() {
+        let rows = cells(Hardware::default(), true);
+        let mut names = vec![];
+        for cell in rows.iter().flatten().filter(|c| !c.0.is_ascii()) {
+            let (_, name) = split_label(cell.0);
+            assert!(Label::find(name).is_some());
+            names.push(name);
+        }
+        assert_eq!(
+            names,
+            ["热点", "显存温度", "显存", "内存", "前部", "底部", "后顶"]
+        );
+        let measure = |s: &str, k: f32| {
+            assert!(s.chars().all(|ch| ch.is_ascii() || ch == '°'));
+            (s.chars().count() as f32 * 14. * k, 30. * k)
+        };
+        let layout = Layout::build(
+            Key {
+                screen: [3840., 2160.],
+                scale: 1.,
+                mem: true,
+                unit: measure("0", 1.),
+            },
+            &rows,
+            measure,
+        )
+        .unwrap();
+        assert!(layout.labels[0][2] >= 96.);
+        assert!(layout.labels[2][0] >= 48. + 70.);
     }
     #[test]
     fn viewport_matrix_and_stable_columns() {

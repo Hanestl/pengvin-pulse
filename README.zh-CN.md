@@ -21,3 +21,7 @@ cargo test --offline --locked
 ```
 
 打包脚本不会修改游戏。仓库不包含宿主源码，升级 SDK 后请重新检查兼容性。
+
+## 面板中文标签
+
+七个固定标签是使用 Noto Sans CJK SC Medium（SIL Open Font License 1.1）渲染的透明图像，并非字体文件。图像已编入动态库，构建和运行都无需安装该字体。只有重新生成图像时才需要 Pillow、Fontconfig 和上述字体，执行 `python3 scripts/labels.py` 即可。修改图像后请重新测试和打包。
