@@ -5,21 +5,21 @@
     {
       "id": "pengvin-pulse",
       "name": "PengVIn Pulse",
-      "version": "0.5.1",
+      "version": "0.6.0",
       "author": "Hanestl",
       "library": "libpengvin_pulse.so",
       "category": "Tools",
-      "summary": "\u7d27\u51d1\u4e09\u884c\u76d1\u63a7\uff1a\u811a\u672c\u56de\u8c03\u7387\u30011% Low\u3001GPU \u70ed\u70b9\u3001CPU \u6e29\u5ea6\u3001\u4e94\u8def\u98ce\u6247\u548c\u5185\u5b58\u3002\u53ef\u8c03\u4f4d\u7f6e\u4e0e\u7f29\u653e\uff0c\u5207\u51fa\u65f6\u6682\u505c\u8ba1\u65f6\u3002",
+      "summary": "\u7d27\u51d1\u4e09\u884c\u76d1\u63a7\uff1a\u5448\u73b0\u7ebf\u7a0b\u8ba1\u65f6\u30011% Low\u3001GPU \u70ed\u70b9\u3001CPU \u6e29\u5ea6\u3001\u4e94\u8def\u98ce\u6247\u548c\u5185\u5b58\u3002\u53ef\u8c03\u4f4d\u7f6e\u4e0e\u7f29\u653e\uff0c\u5207\u51fa\u65f6\u6682\u505c\u8ba1\u65f6\u3002",
       "hotkeys": "Ctrl+F8, Ctrl+F9",
       "updated": "2026-12-31",
       "upstream": "https://github.com/Hanestl/pengvin-pulse",
       "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\">\n  <rect width=\"128\" height=\"128\" rx=\"27\" fill=\"#101927\"/>\n  <path d=\"M20 72h23l13-41 19 67 11-37h22\" fill=\"none\" stroke=\"#65e4ca\" stroke-width=\"9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n  <circle cx=\"108\" cy=\"61\" r=\"7\" fill=\"#ffc873\"/>\n</svg>\n",
       "prebuilt": {
         "repo": "Hanestl/pengvin-pulse",
-        "tag": "v0.5.1",
-        "asset": "pengvin-pulse-v0.5.1-linux-x86_64.tar.gz",
-        "sha256": "9193c0feb9aac4a7533c678e3b8317193cfac73f90200f95c9bcc1427731fc0b",
-        "size": 265465
+        "tag": "v0.6.0",
+        "asset": "pengvin-pulse-v0.6.0-linux-x86_64.tar.gz",
+        "sha256": "516778028fcb9d6ecddf064be6d3b64fe2d724b31a995e9a819a3ae1725788ff",
+        "size": 291060
       }
     }
   ]

@@ -51,7 +51,7 @@ fn cells(h: Hardware, mem: bool) -> [Vec<Cell>; 3] {
     ];
     [gpu, cpu, fans]
 }
-fn numbers(r: Reading, now: std::time::Instant) -> (String, String) {
+pub(crate) fn numbers(r: Reading, now: std::time::Instant) -> (String, String) {
     let fresh = |t: Option<std::time::Instant>| {
         t.is_some_and(|at| {
             now.saturating_duration_since(at) < std::time::Duration::from_millis(1500)

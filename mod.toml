@@ -1,6 +1,6 @@
 name = "PengVIn Pulse"
-version = "0.5.1"
+version = "0.6.0"
 author = "Hanestl"
-description = "紧凑三行监控：脚本回调率、1% Low、GPU 热点、CPU 温度、五路风扇和内存。可调位置与缩放，切出时暂停计时。"
+description = "紧凑三行监控：呈现线程计时、1% Low、GPU 热点、CPU 温度、五路风扇和内存。可调位置与缩放，切出时暂停计时。"
 library = "libpengvin_pulse.so"
 enabled = false

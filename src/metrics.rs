@@ -120,6 +120,9 @@ impl Recent {
         }
         self.queue.push_back((now, dt));
     }
+    pub fn timings(&self) -> impl Iterator<Item = (Instant, Duration)> + '_ {
+        self.queue.iter().copied()
+    }
     pub fn snapshot(&mut self, now: Instant, scratch: &mut Vec<Duration>) -> Comparison {
         while self
             .queue
@@ -205,6 +208,20 @@ impl Probe {
         self.reading.host = Comparison::default();
         self.reading.six = Comparison::default();
         self.reading.id_rate = 0.;
+    }
+    pub fn recent(&self) -> &Recent {
+        &self.recent
+    }
+    pub fn current(&self) -> Reading {
+        self.reading
+    }
+    pub fn break_stream(&mut self) {
+        self.last = None;
+        self.last_ready = None;
+        self.reset_block();
+        self.reading.rate_at = None;
+        self.reading.low_at = None;
+        self.reading.rate = 0.;
     }
     pub fn manual(&mut self) -> Reading {
         self.clear("manual");
