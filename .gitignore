@@ -1,0 +1,8 @@
+/target/
+/.sdk
+/dist/
+*.log
+*.so
+.env
+.idea/
+.vscode/
