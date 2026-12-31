@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub const WINDOW: usize = 1024;
+const MAX_WINDOW: usize = 10_000;
 const PERIOD: Duration = Duration::from_millis(500);
 const BREAK: Duration = Duration::from_secs(10);
 
@@ -19,28 +20,87 @@ pub struct Stats {
     pub resets: u64,
     pub reason: Option<&'static str>,
 }
-impl Stats {
-    pub fn coverage(self) -> Option<f64> {
-        let total = self.accepted + self.gaps + self.missed + self.invalid;
-        (total > 0).then(|| 100. * self.accepted as f64 / total as f64)
-    }
-}
-#[derive(Default, Clone, Copy, Debug)]
+
+#[derive(Clone, Copy, Debug)]
 pub struct Reading {
     pub rate: f64,
+    pub id_rate: f64,
+    pub pre_rate: Option<f64>,
+    pub coverage: Option<f64>,
     pub low: Option<f64>,
     pub tail: Option<f64>,
     pub count: usize,
+    pub window: usize,
+    pub mean: bool,
     pub stats: Stats,
     pub paused: bool,
 }
+impl Default for Reading {
+    fn default() -> Self {
+        Self {
+            rate: 0.,
+            id_rate: 0.,
+            pre_rate: None,
+            coverage: None,
+            low: None,
+            tail: None,
+            count: 0,
+            window: WINDOW,
+            mean: false,
+            stats: Stats::default(),
+            paused: false,
+        }
+    }
+}
+impl Reading {
+    pub fn reliable(&self) -> bool {
+        !self.paused && self.coverage.is_some_and(|c| c >= 90.)
+    }
+}
+
+// Count usable intervals in the last N forward ID positions. A gap costs
+// its full span, but never produces synthetic frame times or an O(gap) loop.
+#[derive(Default)]
+struct Coverage {
+    end: u64,
+    valid: VecDeque<u64>,
+}
+impl Coverage {
+    fn push(&mut self, span: u32, valid: bool, n: usize) -> f64 {
+        self.end += u64::from(span);
+        let start = self.end.saturating_sub(n as u64);
+        while self.valid.front().is_some_and(|i| *i <= start) {
+            self.valid.pop_front();
+        }
+        if valid {
+            self.valid.push_back(self.end);
+        }
+        100. * self.valid.len() as f64 / (self.end - start) as f64
+    }
+}
+
+fn slow_rate(sorted: &[Duration], div: usize, mean: bool) -> Option<f64> {
+    let n = sorted.len();
+    if n < div {
+        return None;
+    }
+    if mean {
+        let tail = &sorted[n - n.div_ceil(div)..];
+        Some(tail.len() as f64 / tail.iter().map(Duration::as_secs_f64).sum::<f64>())
+    } else {
+        Some(1. / sorted[n - n / div].as_secs_f64())
+    }
+}
+
 pub struct Probe {
     last: Option<(u32, Instant)>,
     last_ready: Option<Instant>,
     samples: VecDeque<Duration>,
     scratch: Vec<Duration>,
+    coverage: Coverage,
     elapsed: Duration,
     ticks: usize,
+    advances: u64,
     reading: Reading,
 }
 impl Default for Probe {
@@ -50,32 +110,63 @@ impl Default for Probe {
             last_ready: None,
             samples: VecDeque::with_capacity(WINDOW),
             scratch: Vec::with_capacity(WINDOW),
+            coverage: Coverage::default(),
             elapsed: Duration::ZERO,
             ticks: 0,
+            advances: 0,
             reading: Reading::default(),
         }
     }
 }
 impl Probe {
     fn clear(&mut self, reason: &'static str) {
-        let resets = self.reading.stats.resets + 1;
+        let previous = self.reading;
         self.samples.clear();
-        self.elapsed = Duration::ZERO;
-        self.ticks = 0;
+        self.coverage = Coverage::default();
         self.last = None;
         self.last_ready = None;
+        self.reset_block();
         self.reading = Reading {
+            window: previous.window,
+            mean: previous.mean,
             stats: Stats {
-                resets,
+                resets: previous.stats.resets + 1,
                 reason: Some(reason),
                 ..Stats::default()
             },
             ..Reading::default()
         };
     }
+    fn reset_block(&mut self) {
+        self.elapsed = Duration::ZERO;
+        self.ticks = 0;
+        self.advances = 0;
+        self.reading.rate = 0.;
+        self.reading.id_rate = 0.;
+    }
     pub fn manual(&mut self) -> Reading {
         self.clear("manual");
         self.reading
+    }
+    pub fn configure(&mut self, window: usize, mean: bool) {
+        let n = window.clamp(100, MAX_WINDOW);
+        if n != self.reading.window {
+            if self.last_ready.is_some() {
+                self.clear("window");
+            }
+            self.reading.window = n;
+        }
+        if mean != self.reading.mean {
+            self.reading.mean = mean;
+            self.refresh_lows();
+        }
+    }
+    fn refresh_lows(&mut self) {
+        self.scratch.clear();
+        self.scratch.extend(self.samples.iter().copied());
+        self.scratch.sort_unstable();
+        self.reading.low = slow_rate(&self.scratch, 100, self.reading.mean);
+        self.reading.tail = slow_rate(&self.scratch, 1000, self.reading.mean);
     }
     pub fn record(&mut self, id: u32, now: Instant, ready: bool) -> Option<Reading> {
         if !ready {
@@ -85,72 +176,68 @@ impl Probe {
             self.reading.paused = true;
             self.reading.stats.unready += 1;
             self.last = None;
-            self.elapsed = Duration::ZERO;
-            self.ticks = 0;
-            self.reading.rate = 0.;
+            self.reset_block();
             return Some(self.reading);
         }
-        let interrupted = self
+        if self
             .last_ready
-            .is_some_and(|t| now.saturating_duration_since(t) >= BREAK);
-        if interrupted {
+            .is_some_and(|t| now.saturating_duration_since(t) >= BREAK)
+        {
             self.clear("idle10s");
         }
-        let resumed = self.reading.paused;
         self.reading.paused = false;
         self.last_ready = Some(now);
         let Some((prev, then)) = self.last else {
             self.last = Some((id, now));
-            return (resumed || interrupted).then_some(self.reading);
+            return Some(self.reading);
         };
-        let delta = id.wrapping_sub(prev);
-        let stats = &mut self.reading.stats;
-        if delta == 0 {
-            stats.duplicates += 1;
+        let span = id.wrapping_sub(prev);
+        if span == 0 {
+            self.reading.stats.duplicates += 1;
             return Some(self.reading);
         }
         self.last = Some((id, now));
-        if delta > i32::MAX as u32 {
-            stats.backwards += 1;
-            return Some(self.reading);
-        }
-        if delta > 1 {
-            stats.gaps += 1;
-            stats.missed += u64::from(delta - 1);
+        if span > i32::MAX as u32 {
+            self.reading.stats.backwards += 1;
+            self.reset_block();
             return Some(self.reading);
         }
         let dt = now.saturating_duration_since(then);
+        let valid = span == 1 && !dt.is_zero();
+        self.reading.coverage = Some(self.coverage.push(span, valid, self.reading.window));
+        if span > 1 {
+            self.reading.stats.gaps += 1;
+            self.reading.stats.missed += u64::from(span - 1);
+        }
         if dt.is_zero() {
-            stats.invalid += 1;
+            self.reading.stats.invalid += 1;
             return Some(self.reading);
         }
-        stats.accepted += 1;
-        if self.samples.len() == WINDOW {
-            self.samples.pop_front();
+        if valid {
+            self.reading.stats.accepted += 1;
+            if self.samples.len() == self.reading.window {
+                self.samples.pop_front();
+            }
+            self.samples.push_back(dt);
+            self.reading.count = self.samples.len();
         }
-        self.samples.push_back(dt);
-        self.reading.count = self.samples.len();
+        // Both rates include wall time across gaps. Only the diagnostic ID rate
+        // counts missing identifiers; neither rate claims to be actual presentation.
         self.elapsed += dt;
         self.ticks += 1;
+        self.advances += u64::from(span);
         if self.elapsed < PERIOD {
-            return None;
+            return (!valid).then_some(self.reading);
         }
         self.reading.rate = self.ticks as f64 / self.elapsed.as_secs_f64();
+        self.reading.id_rate = self.advances as f64 / self.elapsed.as_secs_f64();
         self.elapsed = Duration::ZERO;
         self.ticks = 0;
-        self.scratch.clear();
-        self.scratch.extend(self.samples.iter().copied());
-        self.scratch.sort_unstable();
-        let count = self.samples.len();
-        let boundary = |divisor| {
-            (count >= divisor).then(|| 1.0 / self.scratch[count - count / divisor].as_secs_f64())
-        };
-        self.reading.low = boundary(100usize);
-        self.reading.tail = boundary(1000usize);
+        self.advances = 0;
+        self.refresh_lows();
         Some(self.reading)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,7 +294,7 @@ mod tests {
         assert_eq!(r.stats.resets, 0);
         assert!(r.stats.unready > 0);
         assert!(r.stats.gaps > 0);
-        assert!(r.stats.coverage().unwrap() < 100.);
+        assert!(r.coverage.unwrap() < 100.);
         assert!((r.tail.unwrap() - 58.).abs() < 0.01);
     }
     #[test]
@@ -220,7 +307,7 @@ mod tests {
         let gap = p.record(3, t + PERIOD * 2, true).unwrap();
         assert_eq!(gap.count, 1);
         assert_eq!(gap.stats.missed, 2);
-        assert_eq!(gap.stats.coverage(), Some(25.));
+        assert_eq!(gap.coverage, Some(25.));
         assert_eq!(
             p.record(2, t + PERIOD * 3, true).unwrap().stats.backwards,
             1
@@ -235,6 +322,52 @@ mod tests {
         let m = p.manual();
         assert_eq!(m.stats.resets, 2);
         assert_eq!(m.stats.reason, Some("manual"));
-        assert!(m.stats.coverage().is_none());
+        assert!(m.coverage.is_none());
+    }
+
+    #[test]
+    fn skipped_ids_keep_elapsed_time() {
+        let mut p = Probe::default();
+        let t = Instant::now();
+        p.record(0, t, true);
+        p.record(1, t + Duration::from_millis(100), true);
+        let x = p.record(5, t + PERIOD, true).unwrap();
+        assert_eq!((x.rate, x.id_rate, x.count), (4., 10., 1));
+        assert_eq!(x.coverage, Some(20.));
+        assert!(!x.reliable());
+    }
+    #[test]
+    fn coverage_ages_out_in_id_space() {
+        let mut c = Coverage::default();
+        assert_eq!(c.push(50000, false, 4), 0.);
+        for i in 1..=4 {
+            assert_eq!(c.push(1, true, 4), i as f64 * 25.);
+        }
+        assert_eq!(c.push(2, false, 4), 50.);
+    }
+    #[test]
+    fn algorithms_and_thresholds() {
+        let mut v = vec![Duration::from_millis(10); 101];
+        v[100] = Duration::from_millis(30);
+        assert_eq!(slow_rate(&v, 1000, true), None);
+        assert_eq!(slow_rate(&v, 100, true), Some(50.));
+        assert!((slow_rate(&v, 100, false).unwrap() - 100. / 3.).abs() < 1e-8);
+    }
+    #[test]
+    fn setting_changes() {
+        let mut p = Probe::default();
+        let t = Instant::now();
+        p.configure(512, false);
+        for i in 0..=600 {
+            p.record(i, t + Duration::from_millis(i as u64 * 10), true);
+        }
+        p.configure(512, true);
+        assert_eq!(p.reading.count, 512);
+        assert!(p.reading.mean);
+        assert!(p.reading.tail.is_none());
+        p.configure(2048, true);
+        assert_eq!(p.reading.count, 0);
+        assert_eq!(p.reading.stats.reason, Some("window"));
+        assert_eq!(p.manual().window, 2048);
     }
 }

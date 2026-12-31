@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 — sampling quality and adjustable HUD
+
+- Count wall time through gaps, expose ID progression, and withhold lows below 90% recent coverage.
+- Configurable history and tail math; measured layout, scale, opacity and optional VRAM temperature.
+- Opt-in pre-upscale rate for diagnostics only; does not measure displayed frames.
+
 ## 0.2.0 — rolling history and hardware
 
 - Preserve the ring across ID gaps and short readiness changes. Add diagnostics and Ctrl+F9.

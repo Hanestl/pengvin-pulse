@@ -1,12 +1,15 @@
-# Measurement contract
+# Timing contract · 0.3.0
 
-The rate divides accepted script intervals by their summed duration, refreshed every 500 ms of accepted time. A missing frame ID suppresses the ambiguous interval, not the whole ring. Do not interpret this as present timing or assume missed intervals were smooth. Duplicates and backward IDs are counted; only a manual clear or at least 10 s without ready callbacks starts a new window. Temporary not-ready episodes break the timing baseline.
+In each refresh block (≥500 ms), TICK/s counts forward callback transitions divided by their summed wall time, including gaps. ID/s uses the same denominator but sums the positive wrapping ID advances. Repeated IDs do not move the baseline. A backward discontinuity resets the rate block. Neither metric measures Vulkan presents.
 
-COV = accepted / (accepted + forward gaps + missing IDs + invalid durations) since reset. Duplicates, backward jumps and unready episodes are tracked separately, not estimated. This is a data-quality diagnostic, not display frame coverage. The n-th slowest boundary uses floor(N/100) or floor(N/1000); at 1,024 samples the latter is a single worst interval.
+COV = valid consecutive intervals inside the most recent N forward ID positions divided by positions observed (up to N). A jump of k costs k positions: k−1 missing IDs and an unusable interval. This ages out even after long menu sessions. Duplicate, backward and unready events are separate. Unready breaks the baseline, not the sample history.
 
-## In-game checks
+The timing ring keeps N valid intervals. Percentile uses the floor(Nvalid / divisor)-th slowest interval. Slowest mean uses ceil(Nvalid / divisor) intervals and divides that count by their sum in seconds. Divisor is 100 or 1000. Samples below the minimum, paused state or coverage under 90% suppress the corresponding values. Window changes and Ctrl+F9 start a fresh history.
 
-1. Enable Diagnostics. Play for a minute at a steady pace. The count should reach 1,024 and stay full across short gaps. Check GAP, NR, R and LOG.
-2. Use Ctrl+F9 and verify `manual`. Pause for more than 10 s without ready callbacks and check `idle10s` on return. Ctrl+F8 changes visibility only.
-3. Compare with F3 using different corners. Repeat with XeFG off/on. Never infer generated frames by multiplying the tick rate.
-4. Check the five RPM channels against Linux sensors and test the local logging toggle. No v0.2.0 in-game measurements are implied by the offline tests.
+Diagnostics: optional PRE/s counts host pre-upscale callbacks using a separate background timer. Not all render paths use this event. Registration may change the FSR 4 sanitize path; it is off unless explicitly enabled before launch. SDK 0.3.3 does not expose the internal XeFG displayed-frame counter through this callback. Use F3 for displayed FPS.
+
+## Manual comparison
+
+1. Put F3 and Pulse in opposite corners. Leave PRE/s off. Record a minute of steady play, then a menu and a focus switch separately. Compare TICK/s, ID and COV with F3; do not attribute jumps to a particular action without matching timestamps.
+2. Return to play and check that COV recovers as new intervals enter. Change the ring length then toggle the method. Only resizing should reset the ring.
+3. Check visibility, Ctrl+F9, the °C glyph, opacity, scaling and MEM. Compare with XeFG off/on. No in-game v0.3.0 validation is implied by offline tests.

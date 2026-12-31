@@ -1,6 +1,6 @@
 name = "PengVIn Pulse"
-version = "0.2.0"
+version = "0.3.0"
 author = "Hanestl"
-description = "Three-row Linux hardware HUD, five fan speeds, rolling script tick lows and optional diagnostics."
+description = "Compact hardware and fan HUD with adjustable script timing, rolling coverage and two low-rate methods."
 library = "libpengvin_pulse.so"
 enabled = false

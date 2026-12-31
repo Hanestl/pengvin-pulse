@@ -23,23 +23,39 @@ use std::{
 #[derive(Default)]
 struct Shared {
     reading: Mutex<Reading>,
+    passes: AtomicU32,
+    pre_tenths: AtomicU32,
     hardware: Mutex<Hardware>,
     logging: Mutex<bool>,
     log_failed: AtomicBool,
     stop: AtomicBool,
 }
 impl Shared {
+    fn pre_rate(&self) -> Option<f64> {
+        let n = self.pre_tenths.load(Relaxed);
+        (n > 0).then_some(n as f64 / 10.)
+    }
     fn work(&self, dir: PathBuf) {
         let mut sensors = Sensors::discover();
         let mut last = Instant::now();
+        let mut sample_start = last;
         while !self.stop.load(Relaxed) {
             let sample = sensors.sample();
+            let now = Instant::now();
+            let count = self.passes.swap(0, Relaxed);
+            let seconds = now.duration_since(sample_start).as_secs_f64();
+            if seconds >= 0.1 {
+                self.pre_tenths
+                    .store((10. * count as f64 / seconds).round() as u32, Relaxed);
+            }
+            sample_start = now;
             if let Ok(mut h) = self.hardware.lock() {
                 *h = sample;
             }
             if last.elapsed() >= Duration::from_secs(5) {
                 last = Instant::now();
-                let r = self.reading.lock().map(|v| *v).unwrap_or_default();
+                let mut r = self.reading.lock().map(|v| *v).unwrap_or_default();
+                r.pre_rate = self.pre_rate();
                 if let Ok(on) = self.logging.lock() {
                     self.log_failed
                         .store(logbook::append(&dir, r, *on).is_err(), Relaxed);
@@ -56,6 +72,11 @@ pub struct Pulse {
     visible: AtomicBool,
     debug: AtomicBool,
     corner: AtomicU32,
+    window: AtomicU32,
+    mean: AtomicBool,
+    scale: AtomicU32,
+    opacity: AtomicU32,
+    memory_temp: AtomicBool,
     logging: AtomicBool,
 }
 impl Pulse {
@@ -91,6 +112,11 @@ impl NativeMod for Pulse {
             visible: AtomicBool::new(true),
             debug: AtomicBool::new(false),
             corner: AtomicU32::new(0),
+            window: AtomicU32::new(1024),
+            mean: AtomicBool::new(false),
+            scale: AtomicU32::new(100),
+            opacity: AtomicU32::new(84),
+            memory_temp: AtomicBool::new(false),
             logging: AtomicBool::new(false),
         })
     }
@@ -109,6 +135,78 @@ impl NativeMod for Pulse {
             )
             .ok_or("position")?;
         self.corner.store(cfg.get_choice(c), Relaxed);
+        let n = cfg
+            .register_int(
+                "ring_length",
+                "Ring length",
+                "Valid intervals, 512 to 10000. Changing this starts a new window.",
+                1024,
+                512,
+                10000,
+                1,
+                Some(window_size),
+                user,
+            )
+            .ok_or("ring_length")?;
+        window_value(self, cfg.get_int(n));
+        let mode = cfg
+            .register_choice(
+                "low_method",
+                "Low calculation",
+                "Boundary or inverse mean time of the slowest intervals.",
+                &["Percentile", "Slowest mean"],
+                0,
+                Some(low_mode),
+                user,
+            )
+            .ok_or("low_method")?;
+        self.mean.store(cfg.get_choice(mode) == 1, Relaxed);
+        let scale = cfg
+            .register_int(
+                "scale",
+                "Panel scale (%)",
+                "Fit text within the viewport.",
+                100,
+                60,
+                150,
+                5,
+                Some(set_scale),
+                user,
+            )
+            .ok_or("scale")?;
+        self.scale
+            .store(cfg.get_int(scale).clamp(60, 150) as u32, Relaxed);
+        let alpha = cfg
+            .register_int(
+                "opacity",
+                "Background opacity (%)",
+                "0 = transparent, 100 = opaque.",
+                84,
+                0,
+                100,
+                1,
+                Some(set_alpha),
+                user,
+            )
+            .ok_or("opacity")?;
+        self.opacity
+            .store(cfg.get_int(alpha).clamp(0, 100) as u32, Relaxed);
+        let mem = cfg
+            .register_bool(
+                "vram_temp",
+                "VRAM temperature",
+                "Show MEM when an AMD memory sensor is available.",
+                false,
+                Some(set_mem),
+                user,
+            )
+            .ok_or("vram_temp")?;
+        self.memory_temp.store(cfg.get_bool(mem), Relaxed);
+        let pre=cfg.register_bool("probe_upscale","Experimental PRE/s (restart)","Count upscaler passes, not displayed frames. Can change FSR4 processing. Restart game after changing.",false,None,user).ok_or("probe_upscale")?;
+        if cfg.get_bool(pre) {
+            // The host owns registration lifetime and removes callbacks on unload.
+            let _ = host.world().register_pre_upscale(pre_pass, user);
+        }
         let d = cfg
             .register_bool(
                 "diagnostics",
@@ -155,8 +253,10 @@ impl NativeMod for Pulse {
         Ok(())
     }
     fn tick(&self, frame: u32, _dt: f64, ready: bool) {
-        if let Ok(mut p) = self.probe.lock()
-            && let Some(r) = p.record(frame, Instant::now(), ready)
+        let now = Instant::now();
+        let Ok(mut p) = self.probe.lock() else { return };
+        p.configure(self.window.load(Relaxed) as usize, self.mean.load(Relaxed));
+        if let Some(r) = p.record(frame, now, ready)
             && let Ok(mut last) = self.state.reading.lock()
         {
             *last = r;
@@ -166,7 +266,7 @@ impl NativeMod for Pulse {
         if !self.visible.load(Relaxed) {
             return;
         }
-        let Ok(r) = self.state.reading.try_lock().map(|v| *v) else {
+        let Ok(mut r) = self.state.reading.try_lock().map(|v| *v) else {
             return;
         };
         let Ok(h) = self.state.hardware.try_lock().map(|v| *v) else {
@@ -179,11 +279,17 @@ impl NativeMod for Pulse {
         } else {
             "ON"
         };
+        r.pre_rate = self.state.pre_rate();
         hud::draw(
             s,
             r,
             h,
-            self.corner.load(Relaxed),
+            hud::Style {
+                corner: self.corner.load(Relaxed),
+                scale: self.scale.load(Relaxed) as f32 / 100.,
+                opacity: self.opacity.load(Relaxed) as f32 / 100.,
+                memory_temp: self.memory_temp.load(Relaxed),
+            },
             self.debug.load(Relaxed).then_some(status),
         );
     }
@@ -215,4 +321,37 @@ unsafe extern "C" fn position(user: usize, _: ConfigId, v: u32) {
 }
 unsafe extern "C" fn logging(user: usize, _: ConfigId, v: bool) {
     unsafe { &*(user as *const Pulse) }.set_logging(v);
+}
+// Same stable SDK user pointer as the action callbacks above. No graphics resources are accessed.
+unsafe extern "C" fn pre_pass(user: usize, _frame: *const pengvin_mod::events::PreUpscaleFrame) {
+    unsafe { &*(user as *const Pulse) }
+        .state
+        .passes
+        .fetch_add(1, Relaxed);
+}
+fn window_value(p: &Pulse, v: i64) {
+    p.window.store(v.clamp(512, 10000) as u32, Relaxed);
+}
+unsafe extern "C" fn window_size(user: usize, _: ConfigId, v: i64) {
+    window_value(unsafe { &*(user as *const Pulse) }, v);
+}
+unsafe extern "C" fn low_mode(user: usize, _: ConfigId, v: u32) {
+    unsafe { &*(user as *const Pulse) }
+        .mean
+        .store(v == 1, Relaxed);
+}
+unsafe extern "C" fn set_scale(user: usize, _: ConfigId, v: i64) {
+    unsafe { &*(user as *const Pulse) }
+        .scale
+        .store(v.clamp(60, 150) as u32, Relaxed);
+}
+unsafe extern "C" fn set_alpha(user: usize, _: ConfigId, v: i64) {
+    unsafe { &*(user as *const Pulse) }
+        .opacity
+        .store(v.clamp(0, 100) as u32, Relaxed);
+}
+unsafe extern "C" fn set_mem(user: usize, _: ConfigId, v: bool) {
+    unsafe { &*(user as *const Pulse) }
+        .memory_temp
+        .store(v, Relaxed);
 }

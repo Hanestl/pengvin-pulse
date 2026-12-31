@@ -1,15 +1,19 @@
 # PengVIn Pulse
 
-[简体中文](README.zh-CN.md) · Linux · v0.2.0 · Native mod
+[简体中文](README.zh-CN.md) · Linux · v0.3.0 · Native mod
 
 Three compact rows: AMD GPU and Intel CPU, fan RPM, then script timing and memory. The CPU reading is package temperature and total utilization, not watts. Missing data shows `--`. Ctrl+F8 toggles visibility; Ctrl+F9 resets the interval history.
 
-**TICK/s is not display FPS.** 1% and 0.1% are slow-tail boundaries over at most 1,024 valid script intervals (minimum 100 / 1,000 samples). Gaps skip an interval rather than clearing the window. After 10 seconds without a ready callback, the next ready sample begins a new window. See [measurement notes](docs/validation.md).
+**TICK/s measures unique forward script callbacks per second, not display FPS.** Wall time across skipped IDs now counts. A gap still contributes no fabricated frame times. When rolling coverage falls below 90%, lows are withheld (`--`). At least 100 / 1,000 valid intervals are required. A 10 s break without a ready callback clears the history on resume. [Measurement notes](docs/validation.md).
 
 ## Settings
 
+- Ring length: 512–10,000 (default 1,024); resizing clears the window. Below 1,000, the 0.1% field stays unavailable.
+- Low calculation: Percentile (default) or Slowest mean (inverse mean interval).
+- Panel scale: 60–150%; Background opacity: 0–100%. Optional MEM is AMD VRAM temperature, not the hotspot.
+- Experimental PRE/s: **off by default**, restart required. Counts pre-upscaler callbacks only. May change FSR 4 processing; not generated or displayed frames. Leave off during normal play.
+- Diagnostics: COV is recent ID coverage; ID is ID advances per second; PRE is unavailable if the optional probe receives no events. R records the last reset.
 - Panel position: top left by default. Move to another corner if F3 overlaps.
-- Diagnostics: enable the optional fourth row to see occupancy, coverage, gaps, unready episodes, resets and log status.
 - Local diagnostic log: enabled by default. Every five seconds a background worker writes only timing counters and a timestamp in the host mod data directory. `pulse.log` and `pulse.log.1` are capped at 512 KiB each. Turning this off stops new writes, without deleting previous summaries. Nothing is uploaded.
 - Fan mapping for IT8689 boards: CPU 1, OUT 2, BASE 3, FRONT 4. Check your wiring. With multiple AMD GPUs, the largest VRAM device is preferred.
 
