@@ -24,6 +24,9 @@ pub struct Stats {
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
     pub rate: f64,
+    pub rate_at: Option<Instant>,
+    pub low_at: Option<Instant>,
+    pub six: Comparison,
     pub id_rate: f64,
     pub pre_rate: Option<f64>,
     pub coverage: Option<f64>,
@@ -39,6 +42,9 @@ impl Default for Reading {
     fn default() -> Self {
         Self {
             rate: 0.,
+            rate_at: None,
+            low_at: None,
+            six: Comparison::default(),
             id_rate: 0.,
             pre_rate: None,
             coverage: None,
@@ -52,12 +58,6 @@ impl Default for Reading {
         }
     }
 }
-impl Reading {
-    pub fn reliable(&self) -> bool {
-        !self.paused && self.coverage.is_some_and(|c| c >= 90.)
-    }
-}
-
 // Count usable intervals in the last N forward ID positions. A gap costs
 // its full span, but never produces synthetic frame times or an O(gap) loop.
 #[derive(Default)]
@@ -93,7 +93,47 @@ fn one_percent_low(sorted: &[Duration], mean: bool) -> Option<f64> {
     }
 }
 
+// Diagnostic only. Keep the six-second clock separate from the user ring.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Comparison {
+    pub n: usize,
+    pub mean: Option<f64>,
+    pub boundary: Option<f64>,
+    pub max_ms: f64,
+}
+#[derive(Default)]
+struct Recent {
+    queue: VecDeque<(Instant, Duration)>,
+}
+impl Recent {
+    fn add(&mut self, now: Instant, dt: Duration) {
+        if self.queue.len() == MAX_WINDOW {
+            self.queue.pop_front();
+        }
+        self.queue.push_back((now, dt));
+    }
+    fn snapshot(&mut self, now: Instant, scratch: &mut Vec<Duration>) -> Comparison {
+        while self
+            .queue
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_secs(6))
+        {
+            self.queue.pop_front();
+        }
+        scratch.clear();
+        scratch.extend(self.queue.iter().map(|p| p.1));
+        scratch.sort_unstable();
+        Comparison {
+            n: scratch.len(),
+            mean: one_percent_low(scratch, true),
+            boundary: one_percent_low(scratch, false),
+            max_ms: scratch.last().map_or(0., |d| d.as_secs_f64() * 1000.),
+        }
+    }
+}
 pub struct Probe {
+    recent: Recent,
+    last_valid: Option<Instant>,
     last: Option<(u32, Instant)>,
     last_ready: Option<Instant>,
     samples: VecDeque<Duration>,
@@ -107,6 +147,8 @@ pub struct Probe {
 impl Default for Probe {
     fn default() -> Self {
         Self {
+            recent: Recent::default(),
+            last_valid: None,
             last: None,
             last_ready: None,
             samples: VecDeque::with_capacity(WINDOW),
@@ -122,6 +164,8 @@ impl Default for Probe {
 impl Probe {
     fn clear(&mut self, reason: &'static str) {
         let previous = self.reading;
+        self.recent.queue.clear();
+        self.last_valid = None;
         self.samples.clear();
         self.coverage = Coverage::default();
         self.last = None;
@@ -142,7 +186,9 @@ impl Probe {
         self.elapsed = Duration::ZERO;
         self.ticks = 0;
         self.advances = 0;
-        self.reading.rate = 0.;
+        // The HUD expires the previous reading independently of new callbacks.
+        self.recent.queue.clear();
+        self.reading.six = Comparison::default();
         self.reading.id_rate = 0.;
     }
     pub fn manual(&mut self) -> Reading {
@@ -166,6 +212,7 @@ impl Probe {
         self.scratch.clear();
         self.scratch.extend(self.samples.iter().copied());
         self.scratch.sort_unstable();
+        self.reading.low_at = self.last_valid;
         self.reading.low = one_percent_low(&self.scratch, self.reading.mean);
     }
     pub fn background(&mut self) -> Option<Reading> {
@@ -231,6 +278,8 @@ impl Probe {
             return Some(self.reading);
         }
         if valid {
+            self.last_valid = Some(now);
+            self.recent.add(now, dt);
             self.reading.stats.accepted += 1;
             if self.samples.len() == self.reading.window {
                 self.samples.pop_front();
@@ -246,6 +295,8 @@ impl Probe {
         if self.elapsed < PERIOD {
             return (!valid).then_some(self.reading);
         }
+        self.reading.rate_at = Some(now);
+        self.reading.six = self.recent.snapshot(now, &mut self.scratch);
         self.reading.rate = self.ticks as f64 / self.elapsed.as_secs_f64();
         self.reading.id_rate = self.advances as f64 / self.elapsed.as_secs_f64();
         self.elapsed = Duration::ZERO;
@@ -259,6 +310,25 @@ impl Probe {
 mod tests {
     use super::*;
 
+    #[test]
+    fn six_second_boundary_and_no_gap_fabrication() {
+        let t = Instant::now();
+        let mut recent = Recent::default();
+        let mut scratch = Vec::new();
+        for i in 0..=600 {
+            recent.add(t + Duration::from_millis(i * 10), Duration::from_millis(10));
+        }
+        let x = recent.snapshot(t + Duration::from_secs(6), &mut scratch);
+        assert_eq!(x.n, 600);
+        assert_eq!(x.mean, Some(100.));
+        assert_eq!(x.boundary, x.mean);
+        let mut p = Probe::default();
+        p.record(1, t, true);
+        p.record(2, t + PERIOD, true);
+        let r = p.record(100, t + PERIOD * 2, true).unwrap();
+        assert_eq!(r.low_at, Some(t + PERIOD));
+        assert_eq!(r.six.n, 1);
+    }
     #[test]
     fn background_is_not_a_stall() {
         let mut p = Probe::default();
@@ -368,7 +438,7 @@ mod tests {
         let x = p.record(5, t + PERIOD, true).unwrap();
         assert_eq!((x.rate, x.id_rate, x.count), (4., 10., 1));
         assert_eq!(x.coverage, Some(20.));
-        assert!(!x.reliable());
+        assert_eq!(x.six.n, 1);
     }
     #[test]
     fn coverage_ages_out_in_id_space() {

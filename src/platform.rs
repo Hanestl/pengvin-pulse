@@ -73,20 +73,17 @@ pub struct Pulse {
     state: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
     visible: AtomicBool,
-    debug: AtomicBool,
     corner: AtomicU32,
     window: AtomicU32,
     mean: AtomicBool,
     scale: AtomicU32,
     opacity: AtomicU32,
     memory_temp: AtomicBool,
-    logging: AtomicBool,
 }
 impl Pulse {
     fn set_logging(&self, value: bool) {
         if let Ok(mut on) = self.state.logging.lock() {
             *on = value;
-            self.logging.store(value, Relaxed);
             self.state.log_failed.store(false, Relaxed);
         }
     }
@@ -116,14 +113,12 @@ impl NativeMod for Pulse {
             state: Arc::default(),
             worker: Mutex::default(),
             visible: AtomicBool::new(true),
-            debug: AtomicBool::new(false),
             corner: AtomicU32::new(0),
             window: AtomicU32::new(1024),
             mean: AtomicBool::new(false),
             scale: AtomicU32::new(100),
             opacity: AtomicU32::new(74),
             memory_temp: AtomicBool::new(false),
-            logging: AtomicBool::new(false),
         })
     }
     fn register(&self, host: Host) -> Result<(), String> {
@@ -231,7 +226,7 @@ impl NativeMod for Pulse {
             .register_bool(
                 "vram_temp",
                 "显示显存温度",
-                "在第一行显示显存温度。没有可用传感器时显示 --。",
+                "在第一行显示显存温度。没有可用传感器时显示 —。",
                 false,
                 Some(set_mem),
                 user,
@@ -252,22 +247,11 @@ impl NativeMod for Pulse {
             // The host owns registration lifetime and removes callbacks on unload.
             let _ = host.world().register_pre_upscale(pre_pass, user);
         }
-        let d = cfg
-            .register_bool(
-                "diagnostics",
-                "显示采样诊断",
-                "查看样本、覆盖率、跳号和重置原因。1% Low 前的 ~ 表示采样不完整。",
-                false,
-                Some(diagnostics),
-                user,
-            )
-            .ok_or("无法注册采样诊断")?;
-        self.debug.store(cfg.get_bool(d), Relaxed);
         let l = cfg
             .register_bool(
                 "logging",
                 "本地诊断日志",
-                "每 5 秒记录一次采样摘要，仅保存在本机，合计不超过 1 MiB。关闭后保留已有记录。",
+                "每 5 秒记录采样和六秒对照摘要，仅保存在本机，合计不超过 1 MiB。关闭后保留已有记录。",
                 true,
                 Some(logging),
                 user,
@@ -316,20 +300,12 @@ impl NativeMod for Pulse {
         if !self.visible.load(Relaxed) {
             return;
         }
-        let Ok(mut r) = self.state.reading.try_lock().map(|v| *v) else {
+        let Ok(r) = self.state.reading.try_lock().map(|v| *v) else {
             return;
         };
         let Ok(h) = self.state.hardware.try_lock().map(|v| *v) else {
             return;
         };
-        let status = if !self.logging.load(Relaxed) {
-            "关"
-        } else if self.state.log_failed.load(Relaxed) {
-            "写入失败"
-        } else {
-            "开"
-        };
-        r.pre_rate = self.state.pre_rate();
         hud::draw(
             s,
             r,
@@ -342,7 +318,6 @@ impl NativeMod for Pulse {
                 opacity: self.opacity.load(Relaxed) as f32 / 100.,
                 memory_temp: self.memory_temp.load(Relaxed),
             },
-            self.debug.load(Relaxed).then_some(status),
         );
     }
     fn shutdown(&self) {
@@ -362,9 +337,6 @@ unsafe extern "C" fn reset(user: usize, _: ActionId) {
     {
         *r = probe.manual();
     }
-}
-unsafe extern "C" fn diagnostics(user: usize, _: ConfigId, v: bool) {
-    unsafe { &*(user as *const Pulse) }.debug.store(v, Relaxed);
 }
 unsafe extern "C" fn position(user: usize, _: ConfigId, v: u32) {
     unsafe { &*(user as *const Pulse) }

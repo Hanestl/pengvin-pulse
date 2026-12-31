@@ -17,8 +17,12 @@ pub fn append(dir: &Path, reading: Reading, enabled: bool) -> io::Result<()> {
         .unwrap_or_default()
         .as_secs();
     let stats = reading.stats;
+    let now = std::time::Instant::now();
+    let age =
+        |v: Option<std::time::Instant>| v.map(|t| now.saturating_duration_since(t).as_millis());
+    let rounded = |v: Option<f64>| v.map(|x| (x * 10.).round() / 10.);
     let line = format!(
-        "{time} v={} ring={} tick={:.1} window={} coverage={:?} id_rate={:.1} pre={:?} mean={} paused={} background={} accepted={} gaps={} missed={} duplicate={} backwards={} invalid={} unready={} resets={} last={}\n",
+        "{time} v={} ring={} tick={:.1} window={} coverage={:?} id_rate={:.1} pre={:?} mean={} paused={} background={} accepted={} gaps={} missed={} duplicate={} backwards={} invalid={} unready={} resets={} last={} ring_low={:?} six_n={} six_mean={:?} six_p99={:?} six_max_ms={:.2} rate_age_ms={:?} low_age_ms={:?}\n",
         env!("CARGO_PKG_VERSION"),
         reading.count,
         reading.rate,
@@ -37,7 +41,14 @@ pub fn append(dir: &Path, reading: Reading, enabled: bool) -> io::Result<()> {
         stats.invalid,
         stats.unready,
         stats.resets,
-        stats.reason.unwrap_or("none")
+        stats.reason.unwrap_or("none"),
+        rounded(reading.low),
+        reading.six.n,
+        rounded(reading.six.mean),
+        rounded(reading.six.boundary),
+        reading.six.max_ms,
+        age(reading.rate_at),
+        age(reading.low_at)
     );
     rotate(dir, line.as_bytes(), LIMIT)
 }
@@ -86,6 +97,24 @@ mod tests {
         assert_eq!(fs::read(&a).unwrap(), [8, 8, 8, 8, 9, 9, 9, 9]);
         assert_eq!(fs::read(&b).unwrap(), [6, 6, 6, 6, 7, 7, 7, 7]);
         assert!(rotate(&dir, b"oversized", 8).is_err());
+        fs::remove_file(&a).unwrap();
+        append(
+            &dir,
+            Reading {
+                low: Some(41.6),
+                ..Reading::default()
+            },
+            true,
+        )
+        .unwrap();
+        let line = fs::read_to_string(&a).unwrap();
+        assert!(
+            line.contains("ring_low=Some(41.6)")
+                && line.contains("six_n=0")
+                && line.contains("six_mean=None")
+        );
+        append(&dir, Reading::default(), false).unwrap();
+        assert_eq!(fs::read_to_string(&a).unwrap(), line);
         fs::remove_file(a).unwrap();
         fs::remove_file(b).unwrap();
         fs::remove_dir(dir).unwrap();

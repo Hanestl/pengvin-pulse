@@ -2,13 +2,13 @@ use crate::{metrics::Reading, sensors::Hardware};
 use pengvin_mod::overlay::Overlay;
 const MINT: [f32; 4] = [0.40, 0.86, 0.78, 1.];
 const WHITE: [f32; 4] = [0.94, 0.97, 1., 1.];
-const SOFT: [f32; 4] = [0.66, 0.72, 0.81, 1.];
+const SOFT: [f32; 4] = [0.76, 0.81, 0.88, 1.];
 const GOLD: [f32; 4] = [1., 0.81, 0.5, 1.];
 fn int(n: Option<u64>, suffix: &str) -> String {
-    n.map_or_else(|| "--".into(), |v| format!("{v}{suffix}"))
+    n.map_or_else(|| "—".into(), |v| format!("{v}{suffix}"))
 }
 fn num(n: Option<f64>, suffix: &str) -> String {
-    n.map_or_else(|| "--".into(), |v| format!("{v:.1}{suffix}"))
+    n.map_or_else(|| "—".into(), |v| format!("{v:.1}{suffix}"))
 }
 
 pub struct Style {
@@ -45,24 +45,33 @@ fn cells(h: Hardware, mem: bool) -> [Vec<Cell>; 3] {
         Cell("内存", num(h.ram, "G"), "88.8G", MINT),
     ];
     let fans = vec![
-        fan("前部 RPM", h.rpm[4]),
-        fan("底部 RPM", h.rpm[3]),
-        fan("后顶 RPM", h.rpm[2]),
+        fan("RPM  前部", h.rpm[4]),
+        fan("底部", h.rpm[3]),
+        fan("后顶", h.rpm[2]),
     ];
     [gpu, cpu, fans]
 }
-fn low_text(r: Reading) -> String {
-    if r.paused {
-        return "暂停".into();
-    }
-    if r.coverage == Some(0.) {
-        return "缺样".into();
-    }
-    match r.low {
-        None => "采样中".into(),
-        Some(v) if r.reliable() => format!("{v:.1}"),
-        Some(v) => format!("~{v:.1}"),
-    }
+fn numbers(r: Reading, now: std::time::Instant) -> (String, String) {
+    let fresh = |t: Option<std::time::Instant>| {
+        t.is_some_and(|at| {
+            now.saturating_duration_since(at) < std::time::Duration::from_millis(1500)
+        })
+    };
+    let main = if fresh(r.rate_at) && r.rate.is_finite() && r.rate > 0. {
+        if r.rate < 1. {
+            format!("{:.1}", r.rate)
+        } else {
+            format!("{:.0}", r.rate)
+        }
+    } else {
+        "—".into()
+    };
+    let low = num(
+        r.low
+            .filter(|v| v.is_finite() && *v > 0. && fresh(r.low_at)),
+        "",
+    );
+    (main, low)
 }
 fn origin(screen: f32, extent: f32, pad: f32, offset: f32, far: bool) -> f32 {
     let space = (screen - extent).max(0.);
@@ -71,8 +80,7 @@ fn origin(screen: f32, extent: f32, pad: f32, offset: f32, far: bool) -> f32 {
     if far { space - pos } else { pos }
 }
 
-// Keep the number and its unit in separate font runs. Large numerals may
-// select the host display font, which has no Chinese glyphs.
+// Fit each text run independently so the card keeps its original footprint.
 struct Area<'a> {
     surface: &'a Overlay,
     x: f32,
@@ -102,7 +110,7 @@ impl Area<'_> {
         );
     }
 }
-pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&str>) {
+pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style) {
     if s.width < 320. || s.height < 160. {
         return;
     }
@@ -147,7 +155,7 @@ pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&s
     }
     let width = head + body + 4. * pad;
     let top = step * 0.18;
-    let height = top * 2. + step * if debug.is_some() { 4. } else { 3. };
+    let height = top * 2. + step * 3.;
     let margin = (s.height / 180.).clamp(5., 16.);
     let x = origin(s.width, width, margin, style.dx, style.corner % 2 == 1);
     let y = origin(s.height, height, margin, style.dy, style.corner >= 2);
@@ -177,26 +185,8 @@ pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&s
         height,
     };
     let left = x + pad;
-    let unit_w = head * 0.37;
-    let number_w = head - unit_w - pad * 0.35;
-    if r.paused || r.rate <= 0. {
-        let state = if r.background {
-            "后台暂停"
-        } else if r.paused {
-            "暂停"
-        } else {
-            "采样中"
-        };
-        area(left, base, head, 2. * step).text(state, size * 1.25, SOFT, 1);
-    } else {
-        area(left, base, number_w, step * 2.).text(
-            &format!("{:.0}", r.rate),
-            size * 2.08,
-            WHITE,
-            1,
-        );
-        area(left + head - unit_w, base, unit_w, step * 2.).text("回调/秒", size * 0.84, MINT, 1);
-    }
+    let (main, low) = numbers(r, std::time::Instant::now());
+    area(left, base, head, step * 2.).text(&main, size * 2.08, WHITE, 1);
     let low_y = base + 2. * step;
     let low_w = s.measure("1% Low", size * 0.86).0;
     area(left, low_y, low_w, step).text("1% Low", size * 0.86, SOFT, 0);
@@ -206,7 +196,7 @@ pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&s
         head - low_w - pad * 0.35,
         step,
     )
-    .text(&low_text(r), size, GOLD, 2);
+    .text(&low, size, GOLD, 2);
     for (i, row) in rows.iter().enumerate() {
         let gap = (body - totals[i]) / (row.len() - 1) as f32;
         let mut cursor = split + pad;
@@ -218,30 +208,6 @@ pub fn draw(s: &Overlay, r: Reading, h: Hardware, style: Style, debug: Option<&s
             area(cursor + lw, top, w - lw, step).text(value, size, WHITE, 2);
             cursor += w + gap;
         }
-    }
-    if let Some(log) = debug {
-        let st = r.stats;
-        let info = format!(
-            "{}/{}  {}  覆盖 {}  编号/秒 {:.1}  超分前 {}  跳号 {}  未就绪 {}  重置 {}·{}  日志{}",
-            r.count,
-            r.window,
-            if r.mean { "平均" } else { "分位" },
-            num(r.coverage, "%"),
-            r.id_rate,
-            num(r.pre_rate, ""),
-            st.gaps,
-            st.unready,
-            st.resets,
-            match st.reason {
-                Some("manual") => "手动",
-                Some("idle10s") => "中断",
-                Some("window") => "改窗口",
-                _ => "无",
-            },
-            log
-        );
-
-        area(left, base + step * 3., width - 2. * pad, step).text(&info, size * 0.88, SOFT, 0);
     }
 }
 #[cfg(test)]
@@ -265,18 +231,24 @@ mod tests {
         }
     }
     #[test]
-    fn quality_states() {
+    fn numbers_only_and_expiry() {
+        let t = std::time::Instant::now();
         let mut r = Reading::default();
-        assert_eq!(low_text(r), "采样中");
+        assert_eq!(numbers(r, t), ("—".into(), "—".into()));
         r.low = Some(41.2);
-        r.coverage = Some(89.);
-        assert_eq!(low_text(r), "~41.2");
-        r.coverage = Some(90.);
-        assert_eq!(low_text(r), "41.2");
-        r.coverage = Some(0.);
-        assert_eq!(low_text(r), "缺样");
+        r.rate = 58.1;
+        r.rate_at = Some(t);
+        r.low_at = Some(t);
+        r.coverage = Some(42.);
         r.paused = true;
-        assert_eq!(low_text(r), "暂停");
+        assert_eq!(
+            numbers(r, t + std::time::Duration::from_secs(1)),
+            ("58".into(), "41.2".into())
+        );
+        assert_eq!(
+            numbers(r, t + std::time::Duration::from_millis(1500)),
+            ("—".into(), "—".into())
+        );
     }
     #[test]
     fn inset_is_bounded() {
