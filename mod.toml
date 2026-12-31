@@ -1,6 +1,6 @@
 name = "PengVIn Pulse"
-version = "0.1.0"
+version = "0.2.0"
 author = "Hanestl"
-description = "Script tick timing probe with a rolling 1,024-interval tail and live HUD."
+description = "Three-row Linux hardware HUD, five fan speeds, rolling script tick lows and optional diagnostics."
 library = "libpengvin_pulse.so"
 enabled = false

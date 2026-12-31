@@ -1,10 +1,20 @@
 # PengVIn Pulse
 
-[简体中文](README.zh-CN.md) · Linux · Native mod · v0.1.0 timing probe
+[简体中文](README.zh-CN.md) · Linux · v0.2.0 · Native mod
 
-Pulse starts with a measurement question: how closely does the host script tick follow the title frame rate? The top-right HUD reports **script callbacks, not display FPS**. Ctrl+F8 toggles the panel without resetting the sample window.
+Three compact rows: AMD GPU and Intel CPU, fan RPM, then script timing and memory. The CPU reading is package temperature and total utilization, not watts. Missing data shows `--`. Ctrl+F8 toggles visibility; Ctrl+F9 resets the interval history.
+
+**TICK/s is not display FPS.** 1% and 0.1% are slow-tail boundaries over at most 1,024 valid script intervals (minimum 100 / 1,000 samples). Gaps skip an interval rather than clearing the window. After 10 seconds without a ready callback, the next ready sample begins a new window. See [measurement notes](docs/validation.md).
+
+## Settings
+
+- Panel position: top left by default. Move to another corner if F3 overlaps.
+- Diagnostics: enable the optional fourth row to see occupancy, coverage, gaps, unready episodes, resets and log status.
+- Local diagnostic log: enabled by default. Every five seconds a background worker writes only timing counters and a timestamp in the host mod data directory. `pulse.log` and `pulse.log.1` are capped at 512 KiB each. Turning this off stops new writes, without deleting previous summaries. Nothing is uploaded.
+- Fan mapping for IT8689 boards: CPU 1, OUT 2, BASE 3, FRONT 4. Check your wiring. With multiple AMD GPUs, the largest VRAM device is preferred.
 
 ## Install and update in PengVIn
+
 
 In **Mods → Sources**, add `https://github.com/Hanestl/pengvin-pulse` (the repository, not a tag). Refresh, install **PengVIn Pulse** via the prebuilt package, then enable it. Later, refresh this same source and choose **Update** with the game closed. No Rust toolchain is needed. Do not install a second manual copy.
 
@@ -25,5 +35,3 @@ For a separate checkout run `PENGVIN_SOURCE=/path/to/source ./scripts/sdk.sh`. T
 ## Try it
 
 With the game closed, copy the entire `dist/pengvin-pulse` folder into your existing PengVIn mods directory. Enable **PengVIn Pulse** in Mods before launching. To revert, disable it in Mods. The package is disabled by default; the build never installs it.
-
-**TICK/s** is the rate over the last refresh block (at least 500 ms). **1%** is a single slow-tail boundary from the latest 1,024 eligible tick intervals, blank until 100 samples. The fill bar shows window occupancy. See [measurement notes](docs/validation.md) for interpretation and the manual XeFG comparison. Hardware sensors and generated-frame statistics are not part of this probe.

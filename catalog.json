@@ -5,21 +5,21 @@
     {
       "id": "pengvin-pulse",
       "name": "PengVIn Pulse",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "author": "Hanestl",
       "library": "libpengvin_pulse.so",
       "category": "Tools",
-      "summary": "Script tick timing probe with a rolling 1,024-interval tail and live HUD.",
-      "hotkeys": "Ctrl+F8",
+      "summary": "Three-row Linux hardware HUD, five fan speeds, rolling script tick lows and optional diagnostics.",
+      "hotkeys": "Ctrl+F8, Ctrl+F9",
       "updated": "2026-12-31",
       "upstream": "https://github.com/Hanestl/pengvin-pulse",
       "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\">\n  <rect width=\"128\" height=\"128\" rx=\"27\" fill=\"#101927\"/>\n  <path d=\"M20 72h23l13-41 19 67 11-37h22\" fill=\"none\" stroke=\"#65e4ca\" stroke-width=\"9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n  <circle cx=\"108\" cy=\"61\" r=\"7\" fill=\"#ffc873\"/>\n</svg>\n",
       "prebuilt": {
         "repo": "Hanestl/pengvin-pulse",
-        "tag": "v0.1.0",
-        "asset": "pengvin-pulse-v0.1.0-linux-x86_64.tar.gz",
-        "sha256": "5072937b3821864f96692b168db6bce67575e7b0cad38b2cb50e0b4c6e8bcb77",
-        "size": 205965
+        "tag": "v0.2.0",
+        "asset": "pengvin-pulse-v0.2.0-linux-x86_64.tar.gz",
+        "sha256": "3e4f617166ad1e7f91f5958857499a4fce670bf83f79b391df7696f7b198e555",
+        "size": 252047
       }
     }
   ]

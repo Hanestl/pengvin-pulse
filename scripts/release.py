@@ -52,7 +52,7 @@ digest = hashlib.sha256(blob).hexdigest()
 item = {
     "id": name, "name": manifest["name"], "version": version,
     "author": manifest["author"], "library": lib, "category": "Tools",
-    "summary": manifest["description"], "hotkeys": "Ctrl+F8",
+    "summary": manifest["description"], "hotkeys": "Ctrl+F8, Ctrl+F9",
     "updated": dt.datetime.now(dt.timezone.utc).date().isoformat(),
     "upstream": f"https://github.com/{REPO}", "icon": Path("icon.svg").read_text(),
     "prebuilt": {"repo": REPO, "tag": f"v{version}", "asset": asset,
