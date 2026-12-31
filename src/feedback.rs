@@ -14,9 +14,6 @@ const HEADER: u64 = 4096;
 const SIZE: u64 = HEADER + 16 * SLOTS;
 const MAX_BATCH: u64 = 2048;
 const HALF: u64 = 500_000_000;
-const INPUT: u8 = 1;
-const MENU: u8 = 4;
-const AWAY: u8 = 8;
 const LOAD: u8 = 32;
 
 // The producer timestamps records with CLOCK_MONOTONIC, not Unix time.
@@ -126,6 +123,8 @@ impl Record {
 struct History {
     samples: std::collections::VecDeque<Record>,
     recent: Recent,
+    refreshed: Option<Instant>,
+    cached: Comparison,
     scratch: Vec<Duration>,
     resets: u64,
 }
@@ -136,17 +135,15 @@ impl History {
         }
         self.samples.clear();
         self.recent = Recent::default();
+        self.refreshed = None;
+        self.cached = Comparison::default();
     }
     fn add(&mut self, r: Record, at: Instant) -> Result<(), &'static str> {
-        if r.flags & (MENU | AWAY | LOAD) != 0 || r.flags & INPUT == 0 {
+        // Menu, keyboard focus and input discovery do not determine whether
+        // frames were displayed. Only stop at an explicit load boundary.
+        if r.flags & LOAD != 0 {
             self.clear();
-            return Err(if r.flags & AWAY != 0 {
-                "background"
-            } else if r.flags & MENU != 0 {
-                "menu"
-            } else {
-                "loading"
-            });
+            return Err("loading");
         }
         if r.generated == 15 || r.confirmed == 15 {
             self.clear();
@@ -183,7 +180,14 @@ impl History {
         out.flags = last.flags;
         out.span_ns = last.ns - self.samples[0].ns;
         out.frames = (self.samples.len() - 1) as u32;
-        out.timing = self.recent.snapshot(now, &mut self.scratch);
+        if self
+            .refreshed
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
+        {
+            self.cached = self.recent.snapshot(now, &mut self.scratch);
+            self.refreshed = Some(now);
+        }
+        out.timing = self.cached;
         for r in self.samples.iter().skip(1) {
             out.generated += u32::from(r.generated);
             out.confirmed += u32::from(r.confirmed);
@@ -360,6 +364,49 @@ mod tests {
         assert_eq!(v.fps(now + Duration::from_millis(500)), None);
     }
     #[test]
+    fn focus_bit_alone_is_not_a_pause() {
+        let mut h = History::default();
+        let t = Instant::now();
+        for i in 0..80 {
+            let at = t + Duration::from_millis(i * 20);
+            let flags = match i {
+                30..=39 => 27,
+                40..=49 => 29,
+                50..=59 => 24,
+                60..=69 => 21,
+                _ => 19,
+            };
+            h.add(
+                Record {
+                    flags,
+                    ..frame(i, 1, 2)
+                },
+                at,
+            )
+            .unwrap();
+            if i >= 25 {
+                let mut v = h.summary(at);
+                v.at = Some(at);
+                assert_eq!(v.fps(at), Some(100));
+                assert_eq!(v.resets, 0);
+            }
+        }
+        for i in 80..100 {
+            h.add(
+                Record {
+                    flags: 27,
+                    ..frame(i, 1, 0)
+                },
+                t + Duration::from_millis(i * 20),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            h.summary(t + Duration::from_secs(2)).status,
+            "no_confirmation"
+        );
+    }
+    #[test]
     fn no_fabrication() {
         for (g, c, why) in [
             (0, 1, "no_generation"),
@@ -384,7 +431,7 @@ mod tests {
         }
         h.add(frame(29, 1, 1), t).unwrap();
         assert_eq!(h.summary(t).status, "warming");
-        for (flags, why) in [(29, "background"), (21, "menu"), (33, "loading")] {
+        for (flags, why) in [(33, "loading"), (41, "loading")] {
             assert_eq!(
                 h.add(
                     Record {

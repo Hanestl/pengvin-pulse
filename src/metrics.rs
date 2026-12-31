@@ -5,6 +5,10 @@ use std::{
 };
 pub const WINDOW: usize = 1024;
 const MAX_WINDOW: usize = 10_000;
+pub const STALE: Duration = Duration::from_millis(1500);
+pub fn fresh(now: Instant, at: Option<Instant>) -> bool {
+    at.is_some_and(|v| now.saturating_duration_since(v) < STALE)
+}
 const PERIOD: Duration = Duration::from_millis(500);
 const BREAK: Duration = Duration::from_secs(10);
 
@@ -28,10 +32,7 @@ pub struct Reading {
     pub low_at: Option<Instant>,
     pub six: Comparison,
     pub host: Comparison,
-    pub draw: Comparison,
-    pub epoch: u64,
     pub id_rate: f64,
-    pub pre_rate: Option<f64>,
     pub coverage: Option<f64>,
     pub low: Option<f64>,
     pub count: usize,
@@ -49,10 +50,7 @@ impl Default for Reading {
             low_at: None,
             six: Comparison::default(),
             host: Comparison::default(),
-            draw: Comparison::default(),
-            epoch: 0,
             id_rate: 0.,
-            pre_rate: None,
             coverage: None,
             low: None,
             count: 0,
@@ -187,7 +185,6 @@ impl Probe {
         self.reset_block();
         self.reading = Reading {
             window: previous.window,
-            epoch: self.reading.epoch,
             mean: previous.mean,
             stats: Stats {
                 resets: previous.stats.resets + 1,
@@ -203,7 +200,6 @@ impl Probe {
         self.advances = 0;
         // The HUD expires the previous reading independently of new callbacks.
         self.recent.queue.clear();
-        self.reading.epoch = self.reading.epoch.wrapping_add(1);
         self.host_recent.queue.clear();
         self.reading.host = Comparison::default();
         self.reading.six = Comparison::default();
@@ -221,6 +217,8 @@ impl Probe {
         self.reset_block();
         self.reading.rate_at = None;
         self.reading.low_at = None;
+        self.reading.low = None;
+        self.last_valid = None;
         self.reading.rate = 0.;
     }
     pub fn manual(&mut self) -> Reading {
@@ -230,7 +228,7 @@ impl Probe {
     pub fn configure(&mut self, window: usize, mean: bool) {
         let n = window.clamp(100, MAX_WINDOW);
         if n != self.reading.window {
-            if self.last_ready.is_some() {
+            if self.last_ready.is_some() || !self.samples.is_empty() {
                 self.clear("window");
             }
             self.reading.window = n;
@@ -244,17 +242,9 @@ impl Probe {
         self.scratch.clear();
         self.scratch.extend(self.samples.iter().copied());
         self.reading.low_at = self.last_valid;
-        self.reading.low = one_percent_low(&mut self.scratch, self.reading.mean);
-    }
-    pub fn background(&mut self) -> Option<Reading> {
-        if self.reading.background {
-            return None;
-        }
-        self.reading.background = true;
-        self.reading.paused = true;
-        self.last = None;
-        self.reset_block();
-        Some(self.reading)
+        self.reading.low = self
+            .last_valid
+            .and_then(|_| one_percent_low(&mut self.scratch, self.reading.mean));
     }
     #[cfg(test)]
     fn record(&mut self, id: u32, now: Instant, ready: bool) -> Option<Reading> {
@@ -267,13 +257,6 @@ impl Probe {
         ready: bool,
         host_dt: f64,
     ) -> Option<Reading> {
-        if self.reading.background {
-            // A focus change is not a game stall. Resume with a fresh baseline,
-            // even after a long absence, preserving the last foreground ring.
-            self.reading.background = false;
-            self.reading.paused = false;
-            self.last_ready = Some(now);
-        }
         if !ready {
             if self.reading.paused {
                 return None;
@@ -308,6 +291,12 @@ impl Probe {
             return Some(self.reading);
         }
         let dt = now.saturating_duration_since(then);
+        if dt >= STALE {
+            self.break_stream();
+            self.last = Some((id, now));
+            self.last_ready = Some(now);
+            return Some(self.reading);
+        }
         let valid = span == 1 && !dt.is_zero();
         self.reading.coverage = Some(self.coverage.push(span, valid, self.reading.window));
         if span > 1 {
@@ -378,21 +367,16 @@ mod tests {
         assert_eq!(r.six.n, 1);
     }
     #[test]
-    fn background_is_not_a_stall() {
+    fn interruption_breaks_baseline_not_window() {
         let mut p = Probe::default();
         let t = Instant::now();
         p.record(1, t, true);
         p.record(2, t + PERIOD, true);
-        assert!(p.background().unwrap().paused);
-        assert!(p.background().is_none());
-        let resumed = p.record(5000, t + BREAK * 4, true).unwrap();
-        assert!(!resumed.paused && !resumed.background);
-        assert_eq!(resumed.count, 1);
-        let r = p.record(5001, t + BREAK * 4 + PERIOD, true).unwrap();
-        assert_eq!(
-            (r.count, r.stats.gaps, r.stats.resets, r.rate),
-            (2, 0, 0, 2.)
-        );
+        p.break_stream();
+        assert_eq!(p.current().rate_at, None);
+        assert_eq!(p.current().low, None);
+        assert_eq!(p.record(3, t + BREAK * 2, true).unwrap().count, 1);
+        assert_eq!(p.record(4, t + BREAK * 2 + PERIOD, true).unwrap().count, 2);
     }
     #[test]
     fn warmup_and_time_weighted_rate() {
@@ -467,7 +451,7 @@ mod tests {
         assert_eq!(p.record(3, t + PERIOD * 3, true).unwrap().stats.invalid, 1);
         assert_eq!(p.record(4, t + PERIOD * 4, false).unwrap().count, 1);
         assert_eq!(p.record(5, t + PERIOD * 5, true).unwrap().count, 1);
-        assert_eq!(p.record(6, t + PERIOD * 10, true).unwrap().count, 2);
+        assert_eq!(p.record(6, t + PERIOD * 10, true).unwrap().count, 1);
         let pause = p.record(7, t + PERIOD * 10 + BREAK, true).unwrap();
         assert_eq!(pause.count, 0);
         assert_eq!(pause.stats.reason, Some("idle10s"));
@@ -543,8 +527,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.host.n, 150);
         assert_eq!(r.host.mean, Some(62.5));
-        let old = r.epoch;
-        assert_ne!(p.background().unwrap().epoch, old);
+        p.break_stream();
         assert_eq!(p.reading.host.n, 0);
     }
     #[test]

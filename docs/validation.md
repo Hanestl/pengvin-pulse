@@ -1,23 +1,16 @@
-# 0.7.0 显示反馈与绘制检查
+# 采样和验证 · 0.7.1
 
-1. 先开启 XeFG，分别在 F3 开、关状态下游玩至少半分钟。对比圆括号而不是方括号，检查主数字清晰度与 `1%` 一行间距。不要根据倍率预期两个数严格相等。
-2. 关闭帧生成、进入菜单或切出，确认括号隐藏。回到游戏后等待新的半秒窗口。没有兼容共享记录时，基础速率、低帧和硬件仍可独立使用。
-3. 本机日志的 feedback 指示读数状态；fb_frames、fb_generated 和 fb_confirmed 分别是窗口内基础、生成及确认数，除以 fb_ms 对应的秒数得各自速率。shown 为后台结果，draw_shown 为绘制端最近一次取值，需要结合 draw_age_ms。timeline 在低帧之后附加确认显示速率。perf6 是宿主记录时间戳的六秒对照；flags 为宿主状态，fb_resets 为反馈窗口中断次数。
-4. 仅以只读方式使用本进程已有的性能记录。读取失败、格式变化、出现多个不同来源、计数饱和、时间戳异常时不补造显示数字。此接口并非稳定 SDK；若未激活性能历史，不会自动修改用户的诊断偏好。
+1. 正常游玩并让 1% 出现。用小窗口抢占焦点约 10 秒，再返回游戏；不改变帧生成或画面设置。主数字应继续反映实际呈现，窗口不应因焦点变化清零。若有后台限帧，数字会降低。
+2. 检查日志 `focus_out` 和 `focus_in` 附近的 `processed`、`skipped`、`breaks`、`present_n`、`source`。失焦和脚本未就绪是诊断信息，不是呈现开关。`script_paused` 仅指脚本。
+3. 开关帧生成、关闭 F3、进入菜单。只对照 F3 圆括号。确认显示和生成计数都必须新鲜；若后台停止生成或确认，只有括号消失。
+4. 真正停止呈现至少 1.5 秒再恢复，确认中断不计入 1% 。按 Ctrl + F9、修改窗口、切换平均法，确认只有前两者清空窗口。
+5. 日志在模组数据目录，`pulse.log` 与 `pulse.log.1` 各限 512 KiB。关闭后停止写入，不删除已记录内容。
 
-## 0.6.0 实机检查与本地日志
+## 日志字段
 
-1. 保持本地诊断日志开启，不需要启用超分前探针。与 F3 对照时，让游戏先运行 30 秒；正常行驶、截屏、切出，最后正常退出。
-2. 按 session 区分启动批次；按 seq 排序。核对 source=present、processed 持续增长、queue_lost=0。核对 draw_source、draw_value、draw_low 和 draw_age_ms，确认绘制端最近一次拿到的结果，不能把它当成屏幕反馈。
-3. 对比 F3 基础帧与 present6_rate、present6_mean。F3 的生成后数字不是比较目标。1024 窗口和六秒统计差异属于预期，需单独比较。
-4. Ctrl+F8 只隐藏；Ctrl+F9 和修改窗口长度重置两个采样窗口。切出暂停，恢复后先建立新基准。强制结束进程不保证有 shutdown 记录。
-
-## 字段
-
-- event：start、transition、sample、focus_out、shutdown。t_ms 是启动后的单调时间，delay_ms 是写入延迟。timeline 按半秒记录时间、来源、速率、1% Low。
-- source / reason：present 为优先来源，script 为回退，none 为不可用。no_present 表示本段暂无时间戳，不等同于注册失败；warming 等待速率，present_stale 表示时间戳已过期。hud_rate 和 hud_low 是采样时刻面板算法的值。
-- calls 是提供器总调用数，skipped 为非活跃状态或无效尺寸，queue_lost 为无法入队的次数，discarded 为已过期的旧代数据，processed 为已处理时间戳，breaks 为序号、时间或尺寸断点。extent 为回调给出的输出尺寸。
-- present_n / present_total：本窗口样本数与累计有效间隔；present_rate / present_low：呈现速率与所选窗口低帧，需结合 present_age_ms 和 source 判断新鲜度。
-- present6、six、host、draw 分别代表呈现线程、脚本、宿主脚本时长、异步图层绘制。每组含六秒样本数、平均速率、慢帧平均、分位速率及最大间隔。tick、ring、ring_low、coverage、gaps、missed 等字段仅代表脚本。
-- p50_ms、p95_ms、p99_ms 为近期呈现间隔，over33、over50 是超过约 33.33 和达到 50 毫秒的次数。peaks_ms_at_age 记录最长五个间隔的毫秒数与距快照的毫秒数。focus_out 为切出前最后一次发布的快照，不额外重构已过期的尖峰。
-- 不记录画面、输入内容或窗口标题。仅后台写入两个各 512 KiB 的文件；关闭后不写新记录，未写的摘要不保留。
+- session / seq / event：启动批次、序号、事件。timeline 按约半秒记录时间、来源、速率、低帧与确认显示。
+- source / reason：呈现线程、脚本备用或暂无数据，以及选源原因。draw_source、draw_value、draw_low、draw_shown 和 draw_age_ms 为绘制端最近一次取值，不表示物理屏幕的显示时刻。
+- calls、processed、queue_lost、discarded、skipped、breaks：呈现调用、已处理、队列丢失、旧代丢弃、无效尺寸和计时断点。
+- feedback / flags：宿主性能记录状态与标记。fb_frames、fb_generated、fb_confirmed 是 fb_ms 区间内的基础、生成、确认数，shown 按确认数计算。若无兼容记录，不会自动启用宿主诊断。
+- present_n、present_rate、present_low 对应呈现滚动窗口。present6、perf6、six、host 是呈现、宿主性能记录时间戳、脚本和脚本分发的六秒对照。p50_ms、p95_ms、p99_ms 及 peaks_ms_at_age 是近期呈现延迟的分布与最长五个间隔。
+- 日志不包含游戏画面、标题或按键。不上传。

@@ -1,7 +1,7 @@
 use crate::{
     hud, logbook,
-    metrics::{Comparison, Probe, Reading, Recent},
-    present::{self, Clock, Feed, Report, Stamp},
+    metrics::{Comparison, Probe, Reading, fresh},
+    present::{Clock, Feed, Report, Stamp},
     sensors::{Hardware, Sensors},
 };
 use pengvin_mod::{
@@ -22,119 +22,65 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Overlay calls run on a worker and may be coalesced. Never use them as presents.
-#[derive(Default)]
-struct DrawClock {
-    last: Option<Instant>,
-    epoch: u64,
-    recent: Recent,
-    scratch: Vec<Duration>,
-    snapshot: Comparison,
-    refreshed: Option<Instant>,
-}
-impl DrawClock {
-    fn observe(&mut self, now: Instant, epoch: u64) -> Option<Comparison> {
-        if epoch != self.epoch {
-            *self = Self {
-                epoch,
-                ..Self::default()
-            };
-        }
-        let then = self.last.replace(now)?;
-        let dt = now.saturating_duration_since(then);
-        if dt >= Duration::from_millis(1500) {
-            self.recent = Recent::default();
-            self.refreshed = None;
-            self.snapshot = Comparison::default();
-            return Some(self.snapshot);
-        }
-        if !dt.is_zero() {
-            self.recent.add(now, dt);
-        }
-        if self
-            .refreshed
-            .is_some_and(|v| now.saturating_duration_since(v) < Duration::from_millis(500))
-        {
-            return None;
-        }
-        self.snapshot = self.recent.snapshot(now, &mut self.scratch);
-        self.refreshed = Some(now);
-        Some(self.snapshot)
-    }
-}
+// One short lock publishes immutable readings. Focus never controls the frame queue.
 #[derive(Default)]
 struct Published {
     live: Reading,
-    draw_at: Option<Instant>,
     generation: u64,
     report: Report,
-    started: bool,
-    exit: Option<(Instant, Reading, Report, u64)>,
 }
 impl Published {
-    fn publish(&mut self, mut next: Reading, now: Instant) {
-        if next.background
-            && !self.live.background
-            && !self.live.paused
-            && (self.live.rate_at.is_some() || self.report.reading.rate_at.is_some())
-        {
-            self.exit = Some((now, self.for_log(now), self.report, self.generation));
-        }
-        if !self.started
-            || self.live.paused != next.paused
-            || self.live.stats.resets != next.stats.resets
-            || self.live.window != next.window
-            || self.live.background != next.background
+    fn publish(&mut self, mut next: Reading, background: bool) {
+        if self.live.window != next.window
+            || (next.stats.resets != self.live.stats.resets && next.stats.reason == Some("manual"))
         {
             self.generation = self.generation.wrapping_add(1);
-            self.started = true;
         }
-        if self.live.epoch == next.epoch {
-            next.draw = self.live.draw;
-        } else {
-            self.draw_at = None;
-        }
+        next.background = background;
         self.live = next;
     }
     fn for_log(&self, now: Instant) -> Reading {
         let mut r = self.live;
-        let expired = |t: Option<Instant>| {
-            t.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500))
-        };
-        if r.paused || expired(r.rate_at) {
+        if r.paused || !fresh(now, r.rate_at) {
             r.rate = 0.;
             r.id_rate = 0.;
             r.six = Comparison::default();
             r.host = Comparison::default();
-            r.low = None;
-            r.draw = Comparison::default();
             r.coverage = None;
-        }
-        if expired(r.low_at) {
             r.low = None;
         }
-        if expired(self.draw_at) {
-            r.draw = Comparison::default();
+        if !fresh(now, r.low_at) {
+            r.low = None;
         }
         r
     }
 }
+
 #[derive(Default)]
 struct Shared {
     reading: Mutex<Published>,
-    passes: AtomicU32,
-    pre_tenths: AtomicU32,
     hardware: Mutex<Hardware>,
     logging: Mutex<bool>,
     visible: AtomicBool,
     painted: Mutex<Option<logbook::Paint>>,
     stop: AtomicBool,
 }
-impl Shared {
-    fn pre_rate(&self) -> Option<f64> {
-        let n = self.pre_tenths.load(Relaxed);
-        (n > 0).then_some(n as f64 / 10.)
+#[derive(Default)]
+struct HardwareTimer(Option<Instant>);
+impl HardwareTimer {
+    fn due(&mut self, now: Instant) -> bool {
+        if self
+            .0
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500))
+        {
+            return false;
+        }
+        self.0 = Some(now);
+        true
     }
+}
+
+impl Shared {
     fn service(
         &self,
         clock: &mut Clock,
@@ -153,7 +99,7 @@ impl Shared {
         if let Some(reader) = &mut clock.feedback {
             clock.report.feedback = reader.poll(now, generation);
         }
-        let (mut r, exit) = {
+        let r = {
             let Ok(mut p) = self.reading.lock() else {
                 return;
             };
@@ -161,22 +107,16 @@ impl Shared {
                 return;
             }
             p.report = clock.report;
-            (p.for_log(now), p.exit.take())
+            p.for_log(now)
         };
         let Ok(on) = self.logging.lock() else { return };
         if !*on {
             logger.disable();
             return;
         }
-        if !r.paused && r.rate > 0. {
-            r.pre_rate = self.pre_rate();
-        }
         logger.paint = self.painted.lock().ok().and_then(|v| *v);
         let counts = feed.counts();
         let visible = self.visible.load(Relaxed);
-        if let Some((at, prior, report, token)) = exit {
-            logger.exit(at, prior, report, token, counts, visible);
-        }
         logger.update(now, r, clock, counts, visible, stop);
     }
     fn work(&self, dir: PathBuf, feed: Arc<Feed>, rx: Receiver<Stamp>) {
@@ -184,7 +124,7 @@ impl Shared {
         clock.feedback = Some(crate::feedback::Reader::open());
         let mut logger = logbook::Session::new(dir);
         let mut sensors = Sensors::discover();
-        let mut last = None;
+        let mut hardware_timer = HardwareTimer::default();
         loop {
             let now = Instant::now();
             let stop = self.stop.load(Relaxed);
@@ -192,14 +132,7 @@ impl Shared {
             if stop {
                 break;
             }
-            if last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500)) {
-                let count = self.passes.swap(0, Relaxed);
-                if let Some(t) = last {
-                    let secs = now.duration_since(t).as_secs_f64();
-                    self.pre_tenths
-                        .store((10. * count as f64 / secs).round() as u32, Relaxed);
-                }
-                last = Some(now);
+            if hardware_timer.due(now) {
                 let sample = sensors.sample();
                 if let Ok(mut h) = self.hardware.lock() {
                     *h = sample;
@@ -227,8 +160,7 @@ pub struct Pulse {
     dx: AtomicU32,
     dy: AtomicU32,
     probe: Mutex<Probe>,
-    draw_clock: Mutex<DrawClock>,
-    digits: Mutex<crate::digits::Digits>,
+    panel: Mutex<hud::Panel>,
     state: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<()>>>,
     feed: Arc<Feed>,
@@ -243,11 +175,6 @@ pub struct Pulse {
 impl Pulse {
     fn set_logging(&self, value: bool) {
         if let Ok(mut on) = self.state.logging.lock() {
-            if value != *on
-                && let Ok(mut p) = self.state.reading.lock()
-            {
-                p.exit = None;
-            }
             *on = value;
         }
     }
@@ -275,8 +202,7 @@ impl NativeMod for Pulse {
             dx: AtomicU32::new(0),
             dy: AtomicU32::new(0),
             probe: Mutex::default(),
-            draw_clock: Mutex::default(),
-            digits: Mutex::default(),
+            panel: Mutex::default(),
             state: Arc::default(),
             worker: Mutex::default(),
             feed: Arc::new(feed),
@@ -401,25 +327,11 @@ impl NativeMod for Pulse {
             )
             .ok_or("无法注册显存温度")?;
         self.memory_temp.store(cfg.get_bool(mem), Relaxed);
-        let pre = cfg
-            .register_bool(
-                "probe_upscale",
-                "超分前计数（实验性，需重启）",
-                "统计超分前的调用次数，不是显示帧率。可能影响 FSR 4，建议关闭。修改后需重启游戏。",
-                false,
-                None,
-                user,
-            )
-            .ok_or("无法注册超分前计数")?;
-        if cfg.get_bool(pre) {
-            // The host owns registration lifetime and removes callbacks on unload.
-            let _ = host.world().register_pre_upscale(pre_pass, user);
-        }
         let l = cfg
             .register_bool(
                 "logging",
                 "本地诊断日志",
-                "每 5 秒及切换时记录来源、间隔和低帧对照。仅本机保存，合计最多 1 MiB。关闭后保留已有记录。",
+                "每 5 秒和焦点切换时记录帧率与显示反馈。仅存本机，合计最多 1 MiB。",
                 true,
                 Some(logging),
                 user,
@@ -428,7 +340,7 @@ impl NativeMod for Pulse {
         self.set_logging(cfg.get_bool(l));
         host.actions()
             .action("toggle_pulse", "显示或隐藏监控面板")
-            .description("显示或隐藏面板，不影响前台采样。切出游戏会自动暂停计时。")
+            .description("隐藏面板不停止统计。切换窗口后，只要画面仍刷新，帧率就会继续更新。")
             .default_key(KeyChord::new(VK_F8, MOD_CTRL))
             .on_trigger(toggle, user)
             .ok_or("无法注册面板快捷键")?;
@@ -466,50 +378,33 @@ impl NativeMod for Pulse {
         let now = Instant::now();
         let Ok(mut p) = self.probe.lock() else { return };
         p.configure(self.window.load(Relaxed) as usize, self.mean.load(Relaxed));
-        let update = if self.host.input().window_focused() {
-            p.record_host(frame, now, ready, dt)
-        } else {
-            p.background()
-        };
-        if let Some(r) = update
-            && let Ok(mut last) = self.state.reading.lock()
-        {
-            last.publish(r, now);
-            self.feed.activate(last.generation, !r.paused);
+        let background = !self.host.input().window_focused();
+        let _ = p.record_host(frame, now, ready, dt);
+        if let Ok(mut state) = self.state.reading.lock() {
+            let previous = state.generation;
+            state.publish(p.current(), background);
+            if previous != state.generation {
+                self.feed.reset_to(state.generation);
+            }
         }
     }
     fn overlay(&self, s: &Overlay) {
         let now = Instant::now();
-        let Ok((r, display)) = self
-            .state
-            .reading
-            .try_lock()
-            .map(|v| (v.live, present::choose(now, v.live, v.report, v.generation)))
-        else {
-            return;
-        };
-        if !r.paused
-            && r.rate_at
-                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1500))
-            && let Ok(mut draw) = self.draw_clock.try_lock()
-            && let Some(snapshot) = draw.observe(now, r.epoch)
-            && let Ok(mut last) = self.state.reading.try_lock()
-            && r.epoch == last.live.epoch
-        {
-            last.live.draw = snapshot;
-            last.draw_at = Some(now);
-        }
         if !self.state.visible.load(Relaxed) {
             return;
         }
-        let Ok(h) = self.state.hardware.try_lock().map(|v| *v) else {
+        let Ok(mut panel) = self.panel.try_lock() else {
             return;
         };
-        hud::draw(
+        if let Ok(state) = self.state.reading.try_lock() {
+            panel.update(state.live, state.report, state.generation);
+        }
+        if let Ok(h) = self.state.hardware.try_lock() {
+            panel.hardware = *h;
+        }
+        let display = panel.draw(
             s,
-            display.value,
-            display.shown,
-            h,
+            now,
             hud::Style {
                 corner: self.corner.load(Relaxed),
                 dx: self.dx.load(Relaxed) as f32,
@@ -518,7 +413,6 @@ impl NativeMod for Pulse {
                 opacity: self.opacity.load(Relaxed) as f32 / 100.,
                 memory_temp: self.memory_temp.load(Relaxed),
             },
-            self.digits.try_lock().ok().as_deref_mut(),
         );
         if let Ok(mut painted) = self.state.painted.try_lock() {
             *painted = Some(logbook::Paint::from_choice(now, display));
@@ -542,14 +436,10 @@ unsafe extern "C" fn reset(user: usize, _: ActionId) {
     if let Ok(mut probe) = p.probe.lock()
         && let Ok(mut r) = p.state.reading.lock()
     {
-        r.exit = None;
-        let paused = r.live.paused;
         let bg = r.live.background;
-        let mut clear = probe.manual();
-        clear.paused = paused;
-        clear.background = bg;
-        r.publish(clear, Instant::now());
-        p.feed.activate(r.generation, !paused);
+        let clear = probe.manual();
+        r.publish(clear, bg);
+        p.feed.reset_to(r.generation);
     }
 }
 unsafe extern "C" fn position(user: usize, _: ConfigId, v: u32) {
@@ -559,13 +449,6 @@ unsafe extern "C" fn position(user: usize, _: ConfigId, v: u32) {
 }
 unsafe extern "C" fn logging(user: usize, _: ConfigId, v: bool) {
     unsafe { &*(user as *const Pulse) }.set_logging(v);
-}
-// Same stable SDK user pointer as the action callbacks above. No graphics resources are accessed.
-unsafe extern "C" fn pre_pass(user: usize, _frame: *const pengvin_mod::events::PreUpscaleFrame) {
-    unsafe { &*(user as *const Pulse) }
-        .state
-        .passes
-        .fetch_add(1, Relaxed);
 }
 fn window_value(p: &Pulse, v: i64) {
     p.window.store(v.clamp(512, 10000) as u32, Relaxed);
@@ -604,52 +487,9 @@ unsafe extern "C" fn set_mem(user: usize, _: ConfigId, v: bool) {
         .store(v, Relaxed);
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn transition_keeps_one_foreground_snapshot() {
-        let t = Instant::now();
-        let mut s = Published::default();
-        let r = Reading {
-            rate: 50.,
-            rate_at: Some(t),
-            low: Some(29.7),
-            low_at: Some(t),
-            ..Reading::default()
-        };
-        s.publish(r, t);
-        s.publish(
-            Reading {
-                paused: true,
-                background: true,
-                epoch: 1,
-                ..r
-            },
-            t,
-        );
-        assert_eq!(s.exit.take().unwrap().1.low, Some(29.7));
-        assert_eq!(s.for_log(t).low, None);
-        assert_eq!(s.for_log(t).rate, 0.);
-        assert_eq!(s.live.low, Some(29.7));
-        s.publish(r, t);
-        assert_eq!(s.for_log(t + Duration::from_secs(2)).low, None);
-    }
-    #[test]
-    fn draw_epoch_breaks_baseline() {
-        let t = Instant::now();
-        let mut d = DrawClock::default();
-        for i in 0..=125 {
-            d.observe(t + Duration::from_millis(i * 20), 1);
-        }
-        assert_eq!(d.snapshot.mean, Some(50.));
-        assert!(d.observe(t + Duration::from_secs(4), 2).is_none());
-        assert_eq!(d.snapshot.n, 0);
-    }
-}
-
-#[cfg(test)]
 mod integration {
     use super::*;
+    use crate::present;
     #[test]
     fn simulate_drive_and_read_back() {
         let dir = std::env::temp_dir().join(format!(
@@ -685,8 +525,7 @@ mod integration {
             r.rate_at = Some(at);
             r.low_at = Some(at);
             let mut p = s.reading.lock().unwrap();
-            p.publish(r, at);
-            f.activate(p.generation, true);
+            p.publish(r, false);
             drop(p);
             f.capture(at, 3840, 2160);
             if i % 5 == 0 {
@@ -695,21 +534,23 @@ mod integration {
                 step(&mut c, &mut log, i * 20, false);
             }
         }
-        let at = t + Duration::from_millis(8050);
+
         s.reading.lock().unwrap().publish(
             Reading {
                 paused: true,
                 background: true,
                 ..r
             },
-            at,
+            true,
         );
         step(&mut c, &mut log, 8100, false);
+        s.reading.lock().unwrap().publish(r, false);
+        step(&mut c, &mut log, 8150, false);
         step(&mut c, &mut log, 8200, true);
         let text = std::fs::read_to_string(&path).unwrap();
         for tag in [
             "event=start",
-            "source=script",
+            "reason=warming",
             "source=present",
             "present_n=",
             "hud_low=50.00",
@@ -721,7 +562,8 @@ mod integration {
             "extent=3840x2160",
             "queue_lost=0",
             "event=focus_out",
-            "reason=background",
+            "event=focus_in",
+            "background=true",
             "event=shutdown",
         ] {
             assert!(text.contains(tag), "missing {tag}");
@@ -751,5 +593,109 @@ mod integration {
         assert!(!ready);
         assert_eq!(feed.counts().calls, 1);
         assert!(out.rgba_ptr.is_null());
+    }
+    #[test]
+    fn hardware_interval_is_not_the_worker_interval() {
+        let mut timer = HardwareTimer::default();
+        let t = Instant::now();
+        let polls: Vec<_> = (0..=21)
+            .filter(|i| timer.due(t + Duration::from_millis(i * 50)))
+            .collect();
+        assert_eq!(polls, [0, 10, 20]);
+    }
+    #[test]
+    fn replay_focus_loss_without_reset() {
+        let t = Instant::now();
+        let mut shared = Published::default();
+        let (feed, rx) = Feed::channel();
+        let mut clock = Clock::default();
+        for i in 0..=1650 {
+            let now = t + Duration::from_nanos(i * 19_230_769);
+            let away = (1080..1565).contains(&i);
+            // Script can stop while all 485 presentation callbacks continue.
+            shared.publish(
+                Reading {
+                    paused: away,
+                    ..Reading::default()
+                },
+                away,
+            );
+            clock.align(shared.generation, shared.live);
+            feed.capture(now, 3840, 2160);
+            clock.drain(&rx, now);
+            if i >= 1080 {
+                let d = present::choose(now, shared.live, clock.report, shared.generation);
+                assert_eq!(d.source, "present");
+                assert_eq!(d.value.rate.round(), 52.);
+                assert_eq!(d.value.count, 1024);
+                assert_eq!(d.value.low.unwrap().round(), 52.);
+            }
+        }
+        assert_eq!(
+            (
+                clock.report.breaks,
+                feed.counts().skipped,
+                clock.report.processed
+            ),
+            (0, 0, 1651)
+        );
+        shared.publish(
+            Reading {
+                stats: crate::metrics::Stats {
+                    resets: 1,
+                    reason: Some("idle10s"),
+                    ..Default::default()
+                },
+                ..Reading::default()
+            },
+            false,
+        );
+        assert_eq!(shared.generation, 0);
+        shared.publish(
+            Reading {
+                stats: crate::metrics::Stats {
+                    resets: 2,
+                    reason: Some("manual"),
+                    ..Default::default()
+                },
+                ..Reading::default()
+            },
+            true,
+        );
+        assert_eq!(shared.generation, 1);
+    }
+    #[test]
+    fn background_limit_and_real_stop() {
+        let t = Instant::now();
+        let (feed, rx) = Feed::channel();
+        let mut c = Clock::default();
+        let script = Reading {
+            background: true,
+            paused: true,
+            ..Reading::default()
+        };
+        for i in 0..350 {
+            feed.capture(t + Duration::from_nanos(i * 33_333_333), 1920, 1080);
+        }
+        let end = t + Duration::from_nanos(349 * 33_333_333);
+        c.drain(&rx, end);
+        assert_eq!(
+            present::choose(end, script, c.report, 0).value.rate.round(),
+            30.
+        );
+        let resume = end + Duration::from_secs(4);
+        assert_eq!(present::choose(resume, script, c.report, 0).source, "none");
+        feed.capture(resume, 1920, 1080);
+        c.drain(&rx, resume);
+        assert_eq!(c.report.reading.count, 349);
+        assert_eq!(c.report.breaks, 1);
+        assert_eq!(c.report.reading.rate_at, None);
+        for i in 1..=30 {
+            feed.capture(resume + Duration::from_millis(i * 20), 1920, 1080);
+        }
+        c.drain(&rx, resume + Duration::from_millis(600));
+        assert_eq!(c.report.reading.rate, 50.);
+        assert_eq!(c.report.reading.six.max_ms, 20.);
+        assert_eq!(c.report.reading.count, 379);
     }
 }

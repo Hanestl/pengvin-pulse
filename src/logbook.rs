@@ -1,7 +1,7 @@
 //! One bounded local log writer, owned by the mod worker. No file I/O on render callbacks.
 use crate::{
-    metrics::Reading,
-    present::{Choice, Clock, Counts, Detail, Report, STALE, choose},
+    metrics::{Reading, fresh},
+    present::{Choice, Clock, Counts, Detail, Report, choose},
 };
 use std::{
     fs::{self, OpenOptions},
@@ -68,6 +68,7 @@ pub struct Session {
     start: Instant,
     last: Option<Instant>,
     last_point: Option<Instant>,
+    background: Option<bool>,
     last_key: Option<(&'static str, &'static str, u64, u64)>,
     history: String,
     errors: u64,
@@ -85,6 +86,7 @@ impl Session {
             session: unix_ms(),
             last: None,
             last_point: None,
+            background: None,
             last_key: None,
             history: String::new(),
             errors: 0,
@@ -94,20 +96,10 @@ impl Session {
     pub fn disable(&mut self) {
         self.last = None;
         self.last_key = None;
+        self.background = None;
+        self.paint = None;
         self.history.clear();
         self.last_point = None;
-    }
-    pub fn exit(
-        &mut self,
-        at: Instant,
-        r: Reading,
-        report: Report,
-        generation: u64,
-        counts: Counts,
-        visible: bool,
-    ) {
-        let sample = Sample::new(at, r, report, generation, counts, visible);
-        self.emit("focus_out", sample, None);
     }
     pub fn update(
         &mut self,
@@ -145,10 +137,20 @@ impl Session {
             }
             self.last_point = Some(now);
         }
+        let changed = self
+            .background
+            .replace(r.background)
+            .is_some_and(|v| v != r.background);
         let event = if stop {
             "shutdown"
         } else if self.last.is_none() {
             "start"
+        } else if changed {
+            if r.background {
+                "focus_out"
+            } else {
+                "focus_in"
+            }
         } else if self.last_key != Some(key) && elapsed >= Duration::from_millis(200) {
             "transition"
         } else if elapsed >= Duration::from_secs(5) {
@@ -158,9 +160,9 @@ impl Session {
         };
         self.last_key = Some(key);
         let detail = clock.detail(now);
-        self.emit(event, sample, Some(detail));
+        self.emit(event, sample, detail);
     }
-    fn emit(&mut self, event: &str, s: Sample, detail: Option<Detail>) {
+    fn emit(&mut self, event: &str, s: Sample, detail: Detail) {
         use std::fmt::Write;
         let now = s.at;
         let wall = unix_ms();
@@ -178,12 +180,9 @@ impl Session {
         let c = s.choice;
         let v = c.value;
         let q = s.counts;
-        let hud_low = value(v.low.filter(|_| {
-            v.low_at
-                .is_some_and(|t| now.saturating_duration_since(t) < STALE)
-        }));
+        let hud_low = value(v.low.filter(|_| fresh(now, v.low_at)));
         let mut line = format!(
-            "{} v={} session={} seq={} event={} t_ms={} delay_ms={} source={} reason={} visible={} hud_rate={:.2} hud_low={} window={} mean={} paused={} background={} generation={} errors={}",
+            "{} v={} session={} seq={} event={} t_ms={} delay_ms={} source={} reason={} visible={} hud_rate={:.2} hud_low={} window={} mean={} script_paused={} background={} generation={} errors={}",
             wall / 1000,
             env!("CARGO_PKG_VERSION"),
             self.session,
@@ -225,13 +224,12 @@ impl Session {
         );
         let _ = write!(
             line,
-            " ring={} tick={:.2} ring_low={} coverage={} id_rate={:.2} pre={} accepted={} gaps={} missed={} duplicate={} backwards={} invalid={} unready={} resets={} last={} rate_age_ms={} low_age_ms={}",
+            " ring={} tick={:.2} ring_low={} coverage={} id_rate={:.2} accepted={} gaps={} missed={} duplicate={} backwards={} invalid={} unready={} resets={} last={} rate_age_ms={} low_age_ms={}",
             a.count,
             a.rate,
             value(a.low),
             value(a.coverage),
             a.id_rate,
-            value(a.pre_rate),
             st.accepted,
             st.gaps,
             st.missed,
@@ -277,7 +275,6 @@ impl Session {
             ("present6", r.six),
             ("six", a.six),
             ("host", a.host),
-            ("draw", a.draw),
         ] {
             let _ = write!(
                 line,
@@ -289,7 +286,8 @@ impl Session {
                 x.max_ms
             );
         }
-        if let Some(d) = detail {
+        {
+            let d = detail;
             let _ = write!(
                 line,
                 " timing_n={} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} over33={} over50={} peaks_ms_at_age={}",

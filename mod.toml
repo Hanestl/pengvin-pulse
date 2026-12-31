@@ -1,6 +1,6 @@
 name = "PengVIn Pulse"
-version = "0.7.0"
+version = "0.7.1"
 author = "Hanestl"
-description = "紧凑三行监控：基础帧率、帧生成后确认显示帧率、1% 低帧、GPU 热点、CPU、五路风扇和内存。显示反馈不可用时自动隐藏括号。"
+description = "三行监控：基础帧率、帧生成后确认显示帧率、1% 低帧、温度、五路风扇及内存。切换窗口时按真实呈现继续统计。"
 library = "libpengvin_pulse.so"
 enabled = false

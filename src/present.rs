@@ -1,5 +1,5 @@
 //! Timestamps from the host composition path. No Vulkan queries or RGBA frames.
-use crate::metrics::{Probe, Reading};
+use crate::metrics::{Probe, Reading, STALE, fresh};
 use std::{
     sync::{
         atomic::{
@@ -12,7 +12,7 @@ use std::{
 };
 
 const CAPACITY: usize = 2048;
-pub const STALE: Duration = Duration::from_millis(1500);
+
 #[derive(Clone, Copy, Debug)]
 pub struct Stamp {
     pub at: Instant,
@@ -25,8 +25,8 @@ pub struct Feed {
     calls: AtomicU64,
     skipped: AtomicU64,
     lost: AtomicU64,
-    // One token labels all queued timestamps. Bit zero gates capture.
-    gate: AtomicU64,
+    // Only user resets and ring resizing invalidate queued timestamps.
+    generation: AtomicU64,
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Counts {
@@ -43,14 +43,13 @@ impl Feed {
                 calls: AtomicU64::new(0),
                 skipped: AtomicU64::new(0),
                 lost: AtomicU64::new(0),
-                gate: AtomicU64::new(0),
+                generation: AtomicU64::new(0),
             },
             rx,
         )
     }
-    pub fn activate(&self, generation: u64, active: bool) {
-        self.gate
-            .store((generation << 1) | u64::from(active), Release);
+    pub fn reset_to(&self, generation: u64) {
+        self.generation.store(generation, Release);
     }
     pub fn counts(&self) -> Counts {
         Counts {
@@ -60,9 +59,9 @@ impl Feed {
         }
     }
     pub fn capture(&self, at: Instant, width: u32, height: u32) {
-        let token = self.gate.load(Acquire);
+        let generation = self.generation.load(Acquire);
         let seq = self.calls.fetch_add(1, Relaxed);
-        if token & 1 == 0 || width == 0 || height == 0 {
+        if width == 0 || height == 0 {
             self.skipped.fetch_add(1, Relaxed);
             return;
         }
@@ -72,7 +71,7 @@ impl Feed {
                 at,
                 seq,
                 extent: (width, height),
-                generation: token >> 1,
+                generation,
             })
             .is_err()
         {
@@ -99,20 +98,14 @@ pub struct Clock {
     probe: Probe,
     prev: Option<Stamp>,
     pub report: Report,
-    resets: u64,
 }
 impl Clock {
     pub fn align(&mut self, generation: u64, script: Reading) {
-        if self.resets != script.stats.resets || self.report.reading.window != script.window {
+        if self.report.generation != generation || self.report.reading.window != script.window {
             self.probe = Probe::default();
-            self.resets = script.stats.resets;
             self.prev = None;
             self.report.last = None;
-        }
-        if generation != self.report.generation {
-            self.prev = None;
-            self.report.last = None;
-            self.probe.break_stream();
+            self.report.reading = Reading::default();
             self.report.generation = generation;
         }
         self.probe.configure(script.window, script.mean);
@@ -124,16 +117,14 @@ impl Clock {
                 self.report.discarded += 1;
                 continue;
             }
-            if let Some(prev) = self.prev {
-                if sample.seq != prev.seq.wrapping_add(1)
+            if let Some(prev) = self.prev
+                && (sample.seq != prev.seq.wrapping_add(1)
                     || sample.at <= prev.at
                     || sample.extent != prev.extent
-                {
-                    self.report.breaks += 1;
-                    self.probe.break_stream();
-                } else if sample.at.duration_since(prev.at) >= Duration::from_secs(10) {
-                    self.report.breaks += 1;
-                }
+                    || sample.at.saturating_duration_since(prev.at) >= STALE)
+            {
+                self.report.breaks += 1;
+                self.probe.break_stream();
             }
             self.prev = Some(sample);
             self.report.last = Some(sample.at);
@@ -201,21 +192,15 @@ pub struct Choice {
     pub shown: Option<u32>,
 }
 pub fn choose(now: Instant, script: Reading, report: Report, generation: u64) -> Choice {
-    let fresh = |at: Option<Instant>| at.is_some_and(|t| now.saturating_duration_since(t) < STALE);
     let r = report.reading;
-    let reason = if script.paused {
-        if script.background {
-            "background"
-        } else {
-            "unready"
-        }
-    } else if report.generation != generation {
+    // Focus and script readiness are not proof that rendering stopped.
+    let reason = if report.generation != generation {
         "reset"
     } else if report.last.is_none() {
         "no_present"
-    } else if !fresh(report.last) {
+    } else if !fresh(now, report.last) {
         "present_stale"
-    } else if !fresh(r.rate_at) || r.rate <= 0. {
+    } else if !fresh(now, r.rate_at) || r.rate <= 0. {
         "warming"
     } else {
         return Choice {
@@ -225,7 +210,14 @@ pub fn choose(now: Instant, script: Reading, report: Report, generation: u64) ->
             shown: report.feedback.fps(now),
         };
     };
-    if !script.paused && fresh(script.rate_at) && script.rate > 0. {
+    // Fallback only when no valid present stream was observed in this session.
+    // A ticking script must not keep a stopped renderer looking live.
+    if report.generation == generation
+        && report.last.is_none()
+        && !script.paused
+        && fresh(now, script.rate_at)
+        && script.rate > 0.
+    {
         Choice {
             source: "script",
             reason,
@@ -258,7 +250,7 @@ mod tests {
             ..Reading::default()
         };
         c.align(1, script);
-        feed.activate(1, true);
+        feed.reset_to(1);
         assert_eq!(choose(t, script, c.report, 1).source, "script");
         for i in 0..=120 {
             feed.capture(t + Duration::from_millis(i * 20), 3840, 2160);
@@ -273,7 +265,7 @@ mod tests {
         let back = choose(now + STALE, script, c.report, 1);
         assert_eq!(
             (back.source, back.reason, back.value.low),
-            ("script", "present_stale", Some(19.))
+            ("none", "present_stale", None)
         );
         script.stats.resets = 1;
         c.align(2, script);
@@ -286,8 +278,8 @@ mod tests {
         let (f, rx) = Feed::channel();
         let mut c = Clock::default();
         c.align(1, Reading::default());
-        f.capture(t, 1, 1);
-        f.activate(1, true);
+        f.capture(t, 0, 1);
+        f.reset_to(1);
         for i in 0..CAPACITY + 2 {
             f.capture(t + Duration::from_millis(i as u64), 1, 1);
         }
@@ -312,7 +304,7 @@ mod tests {
         let (f, rx) = Feed::channel();
         let mut c = Clock::default();
         c.align(1, Reading::default());
-        f.activate(1, true);
+        f.reset_to(1);
         f.capture(t, 1, 1);
         f.capture(t + Duration::from_millis(75), 1, 1);
         c.drain(&rx, t + Duration::from_millis(76));
